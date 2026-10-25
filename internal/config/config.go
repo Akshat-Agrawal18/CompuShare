@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Config holds all configuration for a CompuShare node
@@ -32,6 +33,13 @@ type Config struct {
 
 	// LogLevel controls logging verbosity
 	LogLevel string
+
+	// TunnelAllowFile lists the peer IDs (one per line) allowed to open a
+	// tunnel to this node's llama.cpp RPC server. A missing file allows nobody.
+	TunnelAllowFile string
+
+	// TunnelAllowPeers are extra allowed peer IDs given on the command line.
+	TunnelAllowPeers []string
 }
 
 // HardwareInfo describes the hardware capabilities of a node
@@ -67,9 +75,17 @@ func Parse() *Config {
 	flag.BoolVar(&cfg.EnableRelay, "enable-relay", true, "Enable circuit relay for NAT traversal")
 	flag.StringVar(&cfg.ModelDir, "model-dir", filepath.Join(defaultDataDir, "models"), "Directory for model files")
 	flag.StringVar(&cfg.LogLevel, "log-level", "info", "Logging level: debug, info, warn, error")
+	flag.StringVar(&cfg.TunnelAllowFile, "tunnel-allow-file", "", "File of peer IDs allowed to use this provider (default <data-dir>/tunnel_allowlist)")
+	var tunnelAllow string
+	flag.StringVar(&tunnelAllow, "tunnel-allow", "", "Comma-separated peer IDs allowed to use this provider, in addition to the allow file")
 
 	// Bootstrap peers (default to hardcoded network seeds)
 	flag.Parse()
+
+	if cfg.TunnelAllowFile == "" {
+		cfg.TunnelAllowFile = filepath.Join(cfg.DataDir, "tunnel_allowlist")
+	}
+	cfg.TunnelAllowPeers = splitList(tunnelAllow)
 
 	// Set default bootstrap peers if none provided
 	if len(cfg.BootstrapPeers) == 0 {
@@ -93,4 +109,15 @@ func Parse() *Config {
 // EnsureDataDir ensures the data directory exists with proper permissions
 func (c *Config) EnsureDataDir() error {
 	return os.MkdirAll(c.DataDir, 0700)
+}
+
+// splitList splits a comma-separated flag value, dropping empty items.
+func splitList(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }

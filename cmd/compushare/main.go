@@ -119,15 +119,19 @@ func startProvider(ctx context.Context, cfg *config.Config, host *libp2p.Host, s
 	}
 	
 	sidecar := llamacpp.NewSidecar(cfg.DataDir)
-	if err := sidecar.DownloadBinary(); err != nil {
-		sugar.Warnf("Failed to download llama-rpc-server MVP binary: %v", err)
+	if err := sidecar.Install(ctx); err != nil {
+		sugar.Fatalf("Failed to install llama.cpp: %v", err)
 	}
 	if err := sidecar.Start(ctx); err != nil {
-		sugar.Fatalf("Failed to start llama-rpc-server sidecar: %v", err)
+		sugar.Fatalf("Failed to start llama.cpp RPC server: %v", err)
 	}
 	defer sidecar.Stop()
 
-	tunnel.RegisterTunnelHandler(host, sidecar.GetPort())
+	tunnelSrv, err := tunnel.StartProvider(host.Underlying(), sidecar.GetPort(), cfg.TunnelAllowFile, cfg.TunnelAllowPeers)
+	if err != nil {
+		sugar.Fatalf("Failed to start tunnel server: %v", err)
+	}
+	defer tunnelSrv.Close()
 
 	<-ctx.Done()
 	return sidecar
@@ -158,15 +162,19 @@ func startCombined(ctx context.Context, cfg *config.Config, host *libp2p.Host, s
 	}
 
 	sidecar := llamacpp.NewSidecar(cfg.DataDir)
-	if err := sidecar.DownloadBinary(); err != nil {
-		sugar.Warnf("Failed to download llama-rpc-server MVP binary: %v", err)
+	if err := sidecar.Install(ctx); err != nil {
+		sugar.Fatalf("Failed to install llama.cpp: %v", err)
 	}
 	if err := sidecar.Start(ctx); err != nil {
-		sugar.Fatalf("Failed to start llama-rpc-server sidecar: %v", err)
+		sugar.Fatalf("Failed to start llama.cpp RPC server: %v", err)
 	}
 	defer sidecar.Stop()
 
-	tunnel.RegisterTunnelHandler(host, sidecar.GetPort())
+	tunnelSrv, err := tunnel.StartProvider(host.Underlying(), sidecar.GetPort(), cfg.TunnelAllowFile, cfg.TunnelAllowPeers)
+	if err != nil {
+		sugar.Fatalf("Failed to start tunnel server: %v", err)
+	}
+	defer tunnelSrv.Close()
 
 	<-ctx.Done()
 	return sidecar

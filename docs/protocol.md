@@ -36,6 +36,28 @@ Each protocol uses a versioned path prefix: `/compushare/<service>/<version>`
 | Model Fetch | `/compushare/model/1.0` | Provider → Consumer | Download model chunks |
 | Karma | `/compushare/karma/1.0` | Bidirectional | Propagate karma scores |
 | Health | `/compushare/health/1.0` | Bidirectional | Liveness probes |
+| Tunnel | `/compushare/tunnel/2.0.0` | Consumer → Provider | Authorized pipe to the provider's llama.cpp RPC server |
+
+### Tunnel Protocol
+
+The consumer's `llama-cli` reaches each provider's llama.cpp RPC server through
+a libp2p stream. The provider's RPC server only listens on `127.0.0.1`.
+
+1. Consumer opens a stream and sends one op byte: `0x01` connect, `0x02` probe.
+2. Provider checks the remote peer ID (authenticated by the libp2p secure
+   channel) against its allowlist, then its per-peer and total limits.
+3. Provider replies with one status byte:
+
+| Status | Meaning |
+|--------|---------|
+| `0x00` | OK. For connect, the stream is now a raw pipe to the RPC server |
+| `0x01` | Peer is not on the allowlist |
+| `0x02` | Peer is over its stream or rate limit, or the provider is full |
+| `0x03` | The provider's RPC server is not reachable |
+| `0x04` | Unknown op |
+
+Any status other than `0x00` ends the stream. A probe never touches the RPC
+server. The old unauthenticated `/compushare/tunnel/1.0` is no longer served.
 
 ### Message Envelope
 
@@ -194,24 +216,36 @@ Models are distributed using **BitTorrent-style chunking**. Model chunks are con
 
 ### Model Manifest
 
+Manifests use schema version 2 (`model/manifest`). Built-in manifests live in
+`storage/manifests/`.
+
 ```json
 {
-  "model_id": "llama-7b-q4",
-  "version": "v1.0",
-  "total_size_gb": 3.5,
-  "piece_size_mb": 1,
-  "pieces": [
-    {
-      "piece_id": 0,
-      "content_hash": "QmWAT...YY",
-      "layers": [0, 1, 2],
-      "size_mb": 1
-    },
-    ...
-  ],
-  "signature": "base64..."
+  "schema_version": 2,
+  "model_id": "tinyllama-1b",
+  "version": "1.1b-chat-v1.0-q4_0",
+  "quantization": "Q4_0",
+  "total_layers": 22,
+  "source": {
+    "url": "https://huggingface.co/<repo>/resolve/<revision>/<file>",
+    "repo": "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF",
+    "revision": "<40-character commit hash>",
+    "file": "tinyllama-1.1b-chat-v1.0.Q4_0.gguf"
+  },
+  "file_sha256": "<SHA-256 of the whole file, as published upstream>",
+  "total_size": 637699456,
+  "piece_size": 16777216,
+  "piece_hashes": ["<SHA-256 of piece 0>", "..."]
 }
 ```
+
+- `file_sha256` and `total_size` are the integrity anchor. They come from the
+  upstream host (the Hugging Face LFS object ID) at the pinned `revision`.
+- `piece_hashes` let a downloader reject a bad piece from a peer early. They are
+  generated with `go run ./cmd/manifestgen`, which refuses to run unless the
+  local file already matches `file_sha256`. A manifest with no piece hashes can
+  verify a whole file but must not be used for peer-to-peer piece downloads.
+- Manifests are not signed yet.
 
 ### Torrent Protocol
 

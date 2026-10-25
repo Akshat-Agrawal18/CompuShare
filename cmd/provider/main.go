@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -30,10 +29,7 @@ func main() {
 	defer logger.Sync()
 	sugar := logger.Sugar()
 
-	// Parse flags
-	flag.Parse()
-
-	// Ensure data directory
+	// Ensure data directory (config.Parse also parses the command-line flags)
 	cfg := config.Parse()
 	if err := cfg.EnsureDataDir(); err != nil {
 		sugar.Fatalf("Failed to create data dir: %v", err)
@@ -105,18 +101,22 @@ func main() {
 		sugar.Fatalf("Failed to start executor: %v", err)
 	}
 
-	// Initialize and start llama.cpp sidecar
+	// Install (checksum-verified) and start the llama.cpp RPC server
 	sidecar = llamacpp.NewSidecar(cfg.DataDir)
-	if err := sidecar.DownloadBinary(); err != nil {
-		sugar.Warnf("Failed to download llama-rpc-server MVP binary: %v", err)
+	if err := sidecar.Install(ctx); err != nil {
+		sugar.Fatalf("Failed to install llama.cpp: %v", err)
 	}
 	if err := sidecar.Start(ctx); err != nil {
-		sugar.Fatalf("Failed to start llama-rpc-server sidecar: %v", err)
+		sugar.Fatalf("Failed to start llama.cpp RPC server: %v", err)
 	}
 	defer sidecar.Stop()
 
-	// Register port tunnel handler so consumers can reach the sidecar
-	tunnel.RegisterTunnelHandler(host, sidecar.GetPort())
+	// Serve authorized tunnels so allowed consumers can reach the RPC server
+	tunnelSrv, err := tunnel.StartProvider(host.Underlying(), sidecar.GetPort(), cfg.TunnelAllowFile, cfg.TunnelAllowPeers)
+	if err != nil {
+		sugar.Fatalf("Failed to start tunnel server: %v", err)
+	}
+	defer tunnelSrv.Close()
 
 	// Initialize torrent seeder for model distribution
 	pieceManager := torrent.NewPieceManager(host, store)
