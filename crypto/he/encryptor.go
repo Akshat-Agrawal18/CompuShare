@@ -151,8 +151,9 @@ func DecryptOutput(ciphertext []byte, secretKey *SecretKey) ([]byte, error) {
 
 	// Decode from CKKS plaintext to float64 values
 	encoder := ckks.NewEncoder(params)
-	var floats []complex128
-	if err := encoder.Decode(pt, &floats); err != nil {
+	// Decode needs a pre-sized slice passed by value, not a pointer to a nil slice.
+	floats := make([]complex128, params.MaxSlots())
+	if err := encoder.Decode(pt, floats); err != nil {
 		return nil, fmt.Errorf("CKKS decode failed: %w", err)
 	}
 
@@ -216,8 +217,9 @@ func DecryptVector(ciphertext []byte, secretKey *SecretKey) ([]float64, error) {
 	pt := decryptor.DecryptNew(container.Ciphertext)
 
 	encoder := ckks.NewEncoder(params)
-	var values []complex128
-	if err := encoder.Decode(pt, &values); err != nil {
+	// Decode needs a pre-sized slice passed by value, not a pointer to a nil slice.
+	values := make([]complex128, params.MaxSlots())
+	if err := encoder.Decode(pt, values); err != nil {
 		return nil, fmt.Errorf("CKKS decode failed: %w", err)
 	}
 
