@@ -259,7 +259,14 @@ func (r *Reputer) Save() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	data, err := json.MarshalIndent(r.localScores, "", "  ")
+	// Scores are written as a list rather than the map itself: peer.ID is a string type
+	// holding raw multihash bytes, and encoding/json would write those bytes verbatim as
+	// map keys (lossy, and unreadable by Load). Each Score's PeerID field encodes properly.
+	scores := make([]*Score, 0, len(r.localScores))
+	for _, score := range r.localScores {
+		scores = append(scores, score)
+	}
+	data, err := json.MarshalIndent(scores, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal karma scores: %w", err)
 	}
@@ -280,5 +287,15 @@ func (r *Reputer) Load() error {
 		return fmt.Errorf("failed to read karma scores: %w", err)
 	}
 
-	return json.Unmarshal(data, &r.localScores)
+	var scores []*Score
+	if err := json.Unmarshal(data, &scores); err != nil {
+		return fmt.Errorf("failed to parse karma scores: %w", err)
+	}
+	for _, score := range scores {
+		if score == nil || score.PeerID == "" {
+			continue
+		}
+		r.localScores[score.PeerID] = score
+	}
+	return nil
 }
