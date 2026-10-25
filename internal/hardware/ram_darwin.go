@@ -1,0 +1,9 @@
+//go:build darwin
+
+package hardware
+
+import "golang.org/x/sys/unix"
+
+func totalRAMBytes() (uint64, error) {
+	return unix.SysctlUint64("hw.memsize")
+}
