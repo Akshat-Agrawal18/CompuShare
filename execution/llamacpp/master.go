@@ -69,7 +69,7 @@ func (m *Master) Run(ctx context.Context, modelPath, prompt string, targets []RP
 		"-p", prompt,
 		"-n", "512", // Generate up to 512 tokens
 		"--rpc", rpcFlag,
-		// Split logic varies by llama.cpp version; traditionally it auto-distributes 
+		// Split logic varies by llama.cpp version; traditionally it auto-distributes
 		// if multiple --rpc targets are given and tensor-split / rpc usage is configured.
 		// For the MVP, we let llama-cli handle the default layer split among specified targets.
 		"--threads", "4",
@@ -84,7 +84,7 @@ func (m *Master) Run(ctx context.Context, modelPath, prompt string, targets []RP
 	if err != nil {
 		return fmt.Errorf("failed to open stdout pipe: %w", err)
 	}
-	
+
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Start(); err != nil {
@@ -101,7 +101,7 @@ func (m *Master) Run(ctx context.Context, modelPath, prompt string, targets []RP
 	for scanner.Scan() {
 		text := scanner.Text()
 		outputBuffer.WriteString(text)
-		
+
 		// Send non-empty chunks back to the UI
 		if tokenCallback != nil {
 			tokenCallback(text)

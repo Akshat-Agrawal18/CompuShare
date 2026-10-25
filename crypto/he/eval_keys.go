@@ -64,7 +64,7 @@ func (ek *EvaluationKeys) MarshalBinary() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal relin key: %w", err)
 	}
-	
+
 	relinLen := uint32(len(relinBytes))
 	buf.WriteByte(byte(relinLen >> 24))
 	buf.WriteByte(byte(relinLen >> 16))

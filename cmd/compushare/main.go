@@ -5,9 +5,6 @@ package main
 
 import (
 	"context"
-	"os"
-	"os/signal"
-	"syscall"
 	"github.com/compushare/compushare/execution/llamacpp"
 	"github.com/compushare/compushare/internal/config"
 	"github.com/compushare/compushare/internal/hardware"
@@ -18,6 +15,9 @@ import (
 	"github.com/compushare/compushare/pipeline"
 	"github.com/compushare/compushare/storage"
 	"go.uber.org/zap"
+	"os"
+	"os/signal"
+	"syscall"
 )
 
 func main() {
@@ -55,7 +55,7 @@ func main() {
 
 	// Initialize testing variable to store sidecar port for provider/combined modes
 	var sidecar *llamacpp.Sidecar
-	
+
 	// Initialize capability discovery
 	capStore := discovery.NewCapabilityStore()
 	if err := discovery.StartCapabilityAdvertisement(ctx, host, hw, capStore, func() int {
@@ -117,7 +117,7 @@ func startProvider(ctx context.Context, cfg *config.Config, host *libp2p.Host, s
 	if err := exec.Start(ctx); err != nil {
 		sugar.Fatalf("Failed to start executor: %v", err)
 	}
-	
+
 	sidecar := llamacpp.NewSidecar(cfg.DataDir)
 	if err := sidecar.DownloadBinary(); err != nil {
 		sugar.Warnf("Failed to download llama-rpc-server MVP binary: %v", err)

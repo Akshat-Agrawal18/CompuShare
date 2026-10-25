@@ -199,8 +199,8 @@ func handleCapabilityMessage(msg *pubsub.Message, store *CapabilityStore) {
 	}
 
 	// Sanity-check hardware claims to reject fraudulent manifests
-	const maxReasonableVRAMGB = 10000  // no single machine has > 10TB VRAM
-	const maxReasonableRAMGB = 100000  // no single machine has > 100TB RAM
+	const maxReasonableVRAMGB = 10000 // no single machine has > 10TB VRAM
+	const maxReasonableRAMGB = 100000 // no single machine has > 100TB RAM
 	if manifest.VRAMGB < 0 || manifest.VRAMGB > maxReasonableVRAMGB {
 		glog.V(4).Infof("Rejecting manifest from %s: implausible VRAM=%dGB", peerID, manifest.VRAMGB)
 		return

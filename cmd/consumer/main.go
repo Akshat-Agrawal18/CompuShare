@@ -7,17 +7,17 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"os"
-	"os/signal"
-	"strings"
-	"syscall"
-	"time"
 	"github.com/compushare/compushare/internal/config"
 	"github.com/compushare/compushare/karma"
 	"github.com/compushare/compushare/network/libp2p"
 	"github.com/compushare/compushare/pipeline"
 	"github.com/compushare/compushare/storage"
 	"go.uber.org/zap"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 )
 
 func main() {
@@ -64,7 +64,6 @@ func main() {
 	}
 
 	sugar.Info("CompuShare consumer ready")
-
 
 	if *interactive {
 		runInteractive(ctx, sugar, orch, *modelID, *maxTokens, *temperature)
@@ -124,7 +123,7 @@ func runInference(ctx context.Context, sugar *zap.SugaredLogger, orch *pipeline.
 	}
 
 	fmt.Printf("\n\n")
-	sugar.Infof("Done in %dms | %d providers", 
+	sugar.Infof("Done in %dms | %d providers",
 		time.Since(start).Milliseconds(), len(result.ProvidersUsed))
 }
 

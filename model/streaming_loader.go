@@ -96,7 +96,7 @@ func (sml *StreamingModelLoader) EnsureLocalModel(ctx context.Context, modelID s
 	if expectedPath == "" {
 		expectedPath = fmt.Sprintf("%s/%s.gguf", sml.store.GetDataDir(), modelID)
 	}
-	
+
 	if err := sml.pieceManager.AssemblePieces(modelID, expectedPath); err != nil {
 		return "", fmt.Errorf("failed to assemble pieces: %w", err)
 	}

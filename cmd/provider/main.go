@@ -166,7 +166,6 @@ func main() {
 
 // detectHardware detects available GPU and RAM
 
-
 // validateHardware checks if this machine meets minimum requirements to be a provider
 func validateHardware(hw config.HardwareInfo) error {
 	// Must have either GPU or sufficient RAM

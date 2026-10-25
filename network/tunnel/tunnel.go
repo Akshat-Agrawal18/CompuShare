@@ -39,9 +39,9 @@ func RegisterTunnelHandler(host *libp2p.Host, localPort int) {
 }
 
 // OpenTunnel establishes a libp2p stream to a remote peer running a tunnel handler
-// and exposes it as a local net.Conn. Wait, for llamas.cpp RPC logic, we need to bind 
+// and exposes it as a local net.Conn. Wait, for llamas.cpp RPC logic, we need to bind
 // to a LOCAL port on the consumer side so llama-cli can connect to it.
-// OpenTunnel creates a local TCP listener and proxies all incoming connections 
+// OpenTunnel creates a local TCP listener and proxies all incoming connections
 // over new libp2p streams to the target peer.
 func OpenTunnel(ctx context.Context, host *libp2p.Host, targetPeerID string) (int, error) {
 	// Parse peer ID string

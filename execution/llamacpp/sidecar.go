@@ -142,7 +142,7 @@ func (s *Sidecar) monitorLoop(ctx context.Context) {
 
 		glog.Infof("Starting llama-rpc-server on port %d...", s.port)
 		s.cmd = exec.CommandContext(ctx, s.binaryPath, "--host", "127.0.0.1", "--port", fmt.Sprintf("%d", s.port))
-		
+
 		s.cmd.Stdout = os.Stdout
 		s.cmd.Stderr = os.Stderr
 

@@ -206,7 +206,7 @@ func (r *Reputer) subscribeLoop(ctx context.Context, sub *pubsub.Subscription) {
 			glog.V(4).Infof("Failed to unmarshal remote karma scores: %v", err)
 			continue
 		}
-		
+
 		r.MergeScores(msg.ReceivedFrom, remoteScores)
 	}
 }

@@ -31,11 +31,11 @@ import (
 // Orchestrator coordinates inference requests across multiple provider nodes.
 // It handles provider selection, layer allocation, and result aggregation.
 type Orchestrator struct {
-	host     *libp2p.Host
-	store    *storage.ContentStore
-	reputer  *karma.Reputer
-	caps     *discovery.CapabilityStore
-	verifier *verification.Verifier
+	host        *libp2p.Host
+	store       *storage.ContentStore
+	reputer     *karma.Reputer
+	caps        *discovery.CapabilityStore
+	verifier    *verification.Verifier
 	cpStore     *CheckpointStore
 	pendingReqs map[string]*InferenceRequest
 	mu          sync.RWMutex
@@ -192,7 +192,7 @@ func (o *Orchestrator) ReRequestInference(ctx context.Context, requestID string)
 	o.mu.RLock()
 	req, ok := o.pendingReqs[requestID]
 	o.mu.RUnlock()
-	
+
 	if !ok {
 		return nil, fmt.Errorf("request %s not found for re-execution", requestID)
 	}
@@ -200,40 +200,40 @@ func (o *Orchestrator) ReRequestInference(ctx context.Context, requestID string)
 	// Just execute the pipeline again with a completely new request ID to avoid endless loops
 	newReq := *req
 	newReq.RequestID = fmt.Sprintf("%s-reexec-%d", req.RequestID, time.Now().UnixNano())
-	
+
 	// Temporarily disable verifier loop by skipping verifier check inside RequestInference?
 	// The problem is RequestInference automatically does VerifyResults which might trigger
 	// another ReRequestInference! But VerifyResults has a statistical 5% chance. It's fine for MVP.
-	
+
 	// 1. Encrypt input
 	encryptedInput, err := he.EncryptInput(newReq.InputText, newReq.PublicKey)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	providers := o.findBestProviders(newReq.NumProviders)
 	allocator := NewLayerAllocator(o.store)
 	alloc := allocator.AllocateLayers(providers, newReq.ModelID)
-	
+
 	encryptedOutput, providerIDs, err := o.executePipeline(ctx, &newReq, encryptedInput, alloc)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	outputBytes, err := he.DecryptOutput(encryptedOutput, newReq.SecretKey)
 	if err != nil {
 		return nil, err
 	}
-	
+
 	outputTokens := make([]int, len(outputBytes))
 	for i, b := range outputBytes {
 		outputTokens[i] = int(b)
 	}
-	
+
 	return &verification.ConsensusResult{
-		RequestID: requestID, // original
-		ConsensusTokens: outputTokens,
-		ProvidersUsed: providerIDs,
+		RequestID:         requestID, // original
+		ConsensusTokens:   outputTokens,
+		ProvidersUsed:     providerIDs,
 		ConsensusAchieved: true,
 	}, nil
 }

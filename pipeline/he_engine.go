@@ -39,11 +39,11 @@ func (h *HEEngine) ExecuteLayer(ctx context.Context, layerRange LayerRange, encr
 	// Simulate processing each layer via HE operations
 	// For MVP, if there are multiple layers, we just add the input to itself
 	// linearly to simulate work.
-	
+
 	currentActivations := encryptedInput
-	
+
 	for l := layerRange.StartLayer; l <= layerRange.EndLayer; l++ {
-		// Mock operations: Let's do an Add. 
+		// Mock operations: Let's do an Add.
 		// Real model would load weights and do Vector Multiply + Add.
 		var err error
 		currentActivations, err = evaluator.Add(currentActivations, currentActivations)

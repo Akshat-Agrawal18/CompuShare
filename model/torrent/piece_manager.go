@@ -321,7 +321,7 @@ func (pm *PieceManager) AssemblePieces(modelID, outputPath string) error {
 			}
 			piece.Data = data
 		}
-		
+
 		if _, err := out.Write(piece.Data); err != nil {
 			return fmt.Errorf("failed writing piece %d: %w", i, err)
 		}
