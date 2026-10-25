@@ -84,7 +84,7 @@ Both are scarce resources that providers contribute to the network.
 
 ### Prerequisites
 
-- Go 1.21+
+- Go 1.24+ (Linux, macOS or Windows)
 - For GPU support: NVIDIA GPU with CUDA, or DirectML (Windows)
 - 8GB+ RAM recommended
 
@@ -92,14 +92,23 @@ Both are scarce resources that providers contribute to the network.
 
 ```bash
 # Clone the repository
-git clone https://github.com/compushare/compushare.git
-cd compushare
+git clone https://github.com/Akshat-Agrawal18/CompuShare.git
+cd CompuShare
 
 # Build all binaries
 go build -o bin/compushare ./cmd/compushare
 go build -o bin/provider ./cmd/provider
 go build -o bin/consumer ./cmd/consumer
 ```
+
+### Test
+
+```bash
+go vet ./...
+go test -race ./...
+```
+
+CI runs the build, `go vet` and the tests on Linux, macOS and Windows for every push and pull request (see `.github/workflows/ci.yml`).
 
 ### Running
 
