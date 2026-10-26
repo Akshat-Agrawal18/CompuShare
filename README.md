@@ -10,7 +10,7 @@ A torrenting-inspired P2P network where users share GPU/CPU compute for running 
 
 **Key Features**:
 - **Free to use** — no tokens, no credits, no payments
-- **Privacy-preserving** — Homomorphic Encryption ensures your data never leaves your machine unencrypted
+- **Encrypted transport** — all traffic between peers is encrypted. Providers that run your request **can read it**; see [Privacy](#privacy)
 - **Pipeline parallelism** — models are split across multiple providers, not replicated
 - **Karma system** — tracks contribution but doesn't gate access (like Reddit karma)
 - **One-click activation** — download → install → auto-joins network
@@ -22,12 +22,11 @@ A torrenting-inspired P2P network where users share GPU/CPU compute for running 
 2. It auto-detects your hardware (GPU + RAM)
 3. It joins the P2P network and starts "seeding" compute
 4. When you want to run an AI model:
-   - Your input is encrypted locally (Homomorphic Encryption)
-   - Encrypted input is split across 3+ provider nodes
+   - The model is split across provider nodes
    - Each provider runs different layers (pipeline parallelism)
-   - Encrypted results flow through the pipeline
-   - Final encrypted output is returned to you
-   - You decrypt it locally — no one ever sees your data
+   - Activations flow through the pipeline over encrypted connections
+   - The output is returned to you
+   - The providers running your layers can see your prompt and output
 5. Your karma score increases based on compute contributed
 ```
 
@@ -39,26 +38,23 @@ Every node runs three roles simultaneously:
 
 | Role | Description |
 |------|-------------|
-| **Consumer** | Request AI inference, encrypt/decrypt locally |
+| **Consumer** | Request AI inference and coordinate the pipeline |
 | **Provider** | Run inference stages for others (background) |
 | **Seeder** | Share model chunks with the network (like torrent seeding) |
 
-### Privacy Architecture
+### Privacy
 
-```
-Consumer's Machine:
-  Input: "explain quantum computing"
-       ↓
-  Local Homomorphic Encryption (HE) — consumer's key only
-       ↓
-  Encrypted input → Provider A (layers 0-15)
-  Encrypted input → Provider B (layers 16-31)
-  Encrypted input → Provider C (layers 32-47)
+CompuShare encrypts all traffic between peers. It does **not** hide your
+prompts from the providers who run them: a provider processing your request
+can read your prompt and the response.
 
-  Providers can ONLY compute on encrypted data
-  They cannot decrypt, cannot see input or output
-  Only the consumer can decrypt with their private key
-```
+- **Use providers you trust** for anything you would not post publicly.
+- **Private swarms** (in progress): for sensitive work, only machines you or
+  your organization admit will serve your requests.
+- **Not used:** CompuShare does not use homomorphic encryption for inference.
+
+Details, including what each party can see: [docs/privacy.md](docs/privacy.md).
+The reasoning behind this: [decision 0001](docs/decisions/0001-privacy-guarantee.md).
 
 ### Hardware Resources
 
@@ -74,7 +70,7 @@ Both are scarce resources that providers contribute to the network.
 | Component | Technology |
 |-----------|------------|
 | P2P Networking | libp2p (Go) |
-| Homomorphic Encryption | Lattigo (CKKS) |
+| Transport Security | libp2p (Noise / TLS) |
 | Model Distribution | BitTorrent-style chunking |
 | Inference Runtime | llama.cpp |
 | Identity | Ed25519 PeerID |
@@ -136,7 +132,7 @@ compushare/
 │   ├── libp2p/host.go          # P2P networking foundation
 │   └── discovery/advertiser.go  # GossipSub capability ads
 ├── crypto/
-│   └── he/encryptor.go         # Homomorphic encryption
+│   └── he/encryptor.go         # Experimental HE (not used for inference)
 ├── pipeline/
 │   ├── orchestrator.go         # Consumer-side pipeline coordination
 │   └── executor.go             # Provider-side inference execution
@@ -156,12 +152,10 @@ compushare/
 
 ## Safety & Security
 
-### Privacy (Homomorphic Encryption)
-- Consumer encrypts input locally before sending
-- Providers compute on encrypted data only
-- Encrypted activations flow between pipeline stages
-- Only consumer can decrypt final output
-- FHE scheme: CKKS (approximate arithmetic for ML)
+### Privacy
+- Connections between peers are encrypted and authenticated by libp2p
+- Providers running your layers can read your prompt and output
+- See [docs/privacy.md](docs/privacy.md)
 
 ### Sybil Resistance
 - Each node = one PeerID (cryptographic identity)
@@ -209,7 +203,7 @@ This is an early-stage project. The architecture is designed but implementation 
 - [x] Consumer CLI
 - [x] Provider service
 - [x] Pipeline orchestrator (design)
-- [x] Homomorphic encryption (Lattigo integration)
+- [ ] ~~Homomorphic encryption~~ dropped as a product claim; see [decision 0001](docs/decisions/0001-privacy-guarantee.md)
 - [x] llama.cpp integration for inference
 - [x] BitTorrent model distribution
 - [x] Multi-provider consensus verification
@@ -226,6 +220,5 @@ MIT
 ## References
 
 - [libp2p](https://libp2p.io/) — P2P networking stack
-- [Lattigo](https://github.com/tuneinsight/lattigo) — Homomorphic encryption in Go
 - [llama.cpp](https://github.com/ggerganov/llama.cpp) — Fast LLM inference
 - [BitTorrent](https://en.wikipedia.org/wiki/BitTorrent) — P2P distribution protocol

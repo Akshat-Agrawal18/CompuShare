@@ -32,7 +32,7 @@ Each protocol uses a versioned path prefix: `/compushare/<service>/<version>`
 
 | Protocol | Path | Direction | Purpose |
 |----------|------|----------|---------|
-| Inference | `/compushare/inference/1.0` | Bidirectional | Run inference on encrypted data |
+| Inference | `/compushare/inference/1.0` | Bidirectional | Run inference stages (data is readable by the provider) |
 | Model Fetch | `/compushare/model/1.0` | Provider → Consumer | Download model chunks |
 | Karma | `/compushare/karma/1.0` | Bidirectional | Propagate karma scores |
 | Health | `/compushare/health/1.0` | Bidirectional | Liveness probes |
@@ -114,6 +114,11 @@ This enables direct peer connections without pub/sub.
 ### Overview
 
 The inference pipeline uses **pipeline parallelism** to distribute a model across multiple providers. Each provider runs a subset of layers.
+
+> **Privacy note.** Activations are not homomorphically encrypted. Connections
+> are encrypted in transit, but each provider sees the activations for its
+> layers in plaintext, which is enough to recover the prompt. The `encrypted_*`
+> field names below are historical. See [privacy.md](privacy.md).
 
 ### Pipeline Stages
 
@@ -310,11 +315,13 @@ message Checkpoint {
 
 ## Security Considerations
 
-### Homomorphic Encryption
+### Data Confidentiality
 
-- Scheme: **CKKS** (approximate arithmetic)
-- Parameters: poly_modulus_degree=8192, coeff_modulus=60+60+60 bits
-- Security: ~128-bit
+- Providers can read the prompts and outputs of the requests they serve.
+- No homomorphic encryption is used for inference. The experimental
+  `crypto/he` package is not on the inference path.
+- See [privacy.md](privacy.md) and
+  [decision 0001](decisions/0001-privacy-guarantee.md).
 
 ### Connection Security
 
@@ -330,7 +337,7 @@ message Checkpoint {
 | Eclipse | DHT authenticated peer lists |
 | DoS | Rate limiting, peer scoring |
 | Result poisoning | Multi-provider consensus |
-| Data theft | HE encryption, container isolation |
+| Data theft by providers | Not prevented; use trusted providers (private swarms planned) |
 
 ---
 
