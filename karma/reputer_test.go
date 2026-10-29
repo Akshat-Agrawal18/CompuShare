@@ -111,3 +111,66 @@ func TestLoadWithoutFileIsNotAnError(t *testing.T) {
 		t.Errorf("Load with no saved file: %v", err)
 	}
 }
+
+// Gossiped karma must never change the first-hand score used for routing,
+// otherwise any peer can promote itself to receive users' prompts.
+func TestGossipCannotRaiseRoutingKarma(t *testing.T) {
+	r := NewReputer(nil, t.TempDir())
+	attacker, accomplice, honest := newPeerID(t), newPeerID(t), newPeerID(t)
+	r.AddContribution(honest, 50_000)
+	honestBefore := r.GetScore(honest).Karma
+
+	r.MergeScores(accomplice, []*Score{
+		{PeerID: attacker, Karma: 1e9},
+		{PeerID: honest, Karma: 0},
+	})
+	r.MergeScores(attacker, []*Score{{PeerID: attacker, Karma: 1e9}})
+
+	if got := r.GetScore(attacker).Karma; got != 1.0 {
+		t.Errorf("attacker routing karma = %v after gossip, want base 1.0", got)
+	}
+	if got := r.GetScore(honest).Karma; got != honestBefore {
+		t.Errorf("honest routing karma = %v after gossip, want unchanged %v", got, honestBefore)
+	}
+	if top := r.GetTopProviders(1); len(top) != 1 || top[0].PeerID != honest {
+		t.Errorf("top provider = %v, want the honest peer", top)
+	}
+
+	// The claim is kept for display, clamped, and self-reports are dropped.
+	med, n := r.ReportedKarma(attacker)
+	if n != 1 || med != maxKarma {
+		t.Errorf("ReportedKarma(attacker) = (%v, %d), want (%v, 1)", med, n, maxKarma)
+	}
+}
+
+func TestGossipRejectsBadValuesAndIsBounded(t *testing.T) {
+	r := NewReputer(nil, t.TempDir())
+	subject := newPeerID(t)
+	r.MergeScores(newPeerID(t), []*Score{
+		nil,
+		{PeerID: subject, Karma: math.NaN()},
+		{PeerID: subject, Karma: math.Inf(1)},
+		{PeerID: subject, Karma: -5},
+		{PeerID: "not-a-peer-id", Karma: 5},
+	})
+	if _, n := r.ReportedKarma(subject); n != 0 {
+		t.Errorf("stored %d invalid reports, want 0", n)
+	}
+
+	for i := 0; i < maxReportersPerSubject+10; i++ {
+		r.MergeScores(newPeerID(t), []*Score{{PeerID: subject, Karma: 3}})
+	}
+	if _, n := r.ReportedKarma(subject); n != maxReportersPerSubject {
+		t.Errorf("reporters stored = %d, want cap of %d", n, maxReportersPerSubject)
+	}
+}
+
+func TestGetScoreReturnsCopy(t *testing.T) {
+	r := NewReputer(nil, t.TempDir())
+	id := newPeerID(t)
+	r.AddContribution(id, 10)
+	r.GetScore(id).Karma = 999
+	if r.GetScore(id).Karma == 999 {
+		t.Error("caller mutated internal score through GetScore")
+	}
+}

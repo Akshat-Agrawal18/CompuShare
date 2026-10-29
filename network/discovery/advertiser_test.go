@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"crypto/rand"
+	"fmt"
 	"testing"
 	"time"
 
@@ -90,5 +91,42 @@ func TestCleanupStaleProviders(t *testing.T) {
 	got := cs.GetProviders()
 	if len(got) != 1 || got[0].PeerID != fresh.String() {
 		t.Errorf("after cleanup GetProviders = %+v, want only the fresh provider", got)
+	}
+}
+
+func TestCapabilityStoreConcurrentAccess(t *testing.T) {
+	cs := NewCapabilityStore()
+	ids := make([]peer.ID, 20)
+	for i := range ids {
+		ids[i] = newPeerID(t)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 500; i++ {
+			id := ids[i%len(ids)]
+			cs.UpdateProvider(id, &CapabilityManifest{PeerID: id.String(), RAMGB: i, IsProvider: true})
+			if i%50 == 0 {
+				cs.CleanupStaleProviders(time.Hour)
+			}
+		}
+	}()
+	for i := 0; i < 500; i++ {
+		for _, p := range cs.GetProviders() {
+			_ = p.RAMGB
+		}
+		cs.FindProvidersForTask(0, 0, 5)
+	}
+	<-done
+}
+
+func TestCapabilityStoreIsBounded(t *testing.T) {
+	cs := NewCapabilityStore()
+	for i := 0; i < maxStoredProviders+5; i++ {
+		id := peer.ID(fmt.Sprintf("peer-%d", i))
+		cs.UpdateProvider(id, &CapabilityManifest{IsProvider: true})
+	}
+	if n := len(cs.GetProviders()); n != maxStoredProviders {
+		t.Errorf("store holds %d providers, want cap of %d", n, maxStoredProviders)
 	}
 }

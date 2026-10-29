@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -40,12 +41,22 @@ type Score struct {
 	Karma float64
 }
 
-// Reputer manages karma scoring for nodes
+// Reputer manages karma scoring for nodes.
+//
+// Only first-hand observations (work this node saw a peer complete or fail)
+// go into localScores, and only localScores drive provider selection. Scores
+// gossiped by other peers are unauthenticated claims: any peer can say anything
+// about anyone. They are kept apart in reported, for display, and can never
+// raise or lower the karma this node uses to choose who receives prompts.
 type Reputer struct {
 	host *libp2p.Host
 
-	// localScores caches karma scores locally
+	// localScores holds first-hand karma, the only karma used for routing
 	localScores map[peer.ID]*Score
+
+	// reported holds what other peers gossiped, keyed by subject then reporter.
+	// Display only; bounded by maxReportedSubjects and maxReportersPerSubject.
+	reported map[peer.ID]map[peer.ID]Score
 
 	// mutex for thread-safe access to localScores
 	mu sync.RWMutex
@@ -59,6 +70,7 @@ func NewReputer(host *libp2p.Host, dataDir string) *Reputer {
 	return &Reputer{
 		host:            host,
 		localScores:     make(map[peer.ID]*Score),
+		reported:        make(map[peer.ID]map[peer.ID]Score),
 		persistencePath: filepath.Join(dataDir, "karma_scores.json"),
 	}
 }
@@ -114,13 +126,15 @@ func (r *Reputer) AddFailure(peerID peer.ID) {
 	}
 }
 
-// GetScore returns the karma score for a peer
+// GetScore returns a copy of this node's first-hand karma for a peer. Gossip
+// from other peers never affects it.
 func (r *Reputer) GetScore(peerID peer.ID) *Score {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	if score, ok := r.localScores[peerID]; ok {
-		return score
+		cp := *score
+		return &cp
 	}
 
 	// Return default score for unknown peers
@@ -137,7 +151,8 @@ func (r *Reputer) GetTopProviders(n int) []*Score {
 
 	var scores []*Score
 	for _, score := range r.localScores {
-		scores = append(scores, score)
+		cp := *score
+		scores = append(scores, &cp)
 	}
 
 	// Sort by karma descending (simple bubble sort for now)
@@ -197,8 +212,14 @@ func (r *Reputer) subscribeLoop(ctx context.Context, sub *pubsub.Subscription) {
 			glog.Errorf("Subscription error on karma topic: %v", err)
 			continue
 		}
-		if msg.ReceivedFrom == r.host.PeerID() {
-			continue // skip our own messages
+		// GetFrom is the signed original author. ReceivedFrom is only the
+		// neighbour that forwarded the message.
+		author := msg.GetFrom()
+		if author == "" || author == r.host.PeerID() {
+			continue
+		}
+		if len(msg.Data) > maxGossipBytes {
+			continue
 		}
 
 		var remoteScores []*Score
@@ -207,7 +228,7 @@ func (r *Reputer) subscribeLoop(ctx context.Context, sub *pubsub.Subscription) {
 			continue
 		}
 
-		r.MergeScores(msg.ReceivedFrom, remoteScores)
+		r.MergeScores(author, remoteScores)
 	}
 }
 
@@ -216,7 +237,8 @@ func (r *Reputer) propagateOnce(ctx context.Context, topic *pubsub.Topic) {
 	r.mu.RLock()
 	scores := make([]*Score, 0, len(r.localScores))
 	for _, s := range r.localScores {
-		scores = append(scores, s)
+		cp := *s
+		scores = append(scores, &cp)
 	}
 	r.mu.RUnlock()
 
@@ -234,24 +256,74 @@ func (r *Reputer) propagateOnce(ctx context.Context, topic *pubsub.Topic) {
 	glog.V(4).Infof("Propagated %d karma scores", len(scores))
 }
 
-// MergeScores merges karma scores from another peer
-func (r *Reputer) MergeScores(peerID peer.ID, remoteScores []*Score) {
+// Limits on gossiped karma, so a flood of fake peers cannot exhaust memory.
+const (
+	maxGossipBytes         = 256 << 10
+	maxScoresPerMessage    = 1000
+	maxReportedSubjects    = 10000
+	maxReportersPerSubject = 32
+	maxKarma               = 1000.0
+)
+
+// MergeScores records karma that reporter claims about other peers. The claims
+// are stored for display only: they never change the first-hand scores that
+// GetScore returns and provider selection uses. A peer's claims about itself
+// are ignored, values are clamped, and storage is bounded.
+func (r *Reputer) MergeScores(reporter peer.ID, remoteScores []*Score) {
+	if len(remoteScores) > maxScoresPerMessage {
+		remoteScores = remoteScores[:maxScoresPerMessage]
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	for _, remote := range remoteScores {
-		local, ok := r.localScores[remote.PeerID]
-		if !ok {
-			// New peer - add directly
-			r.localScores[remote.PeerID] = remote
+		if remote == nil || remote.PeerID == "" || remote.PeerID == reporter {
 			continue
 		}
-
-		// Merge: keep the higher score
-		if remote.Karma > local.Karma {
-			r.localScores[remote.PeerID] = remote
+		if remote.PeerID.Validate() != nil {
+			continue
 		}
+		k := remote.Karma
+		if math.IsNaN(k) || math.IsInf(k, 0) || k < 0 {
+			continue
+		}
+		if k > maxKarma {
+			k = maxKarma
+		}
+
+		byReporter, ok := r.reported[remote.PeerID]
+		if !ok {
+			if len(r.reported) >= maxReportedSubjects {
+				continue
+			}
+			byReporter = make(map[peer.ID]Score)
+			r.reported[remote.PeerID] = byReporter
+		}
+		if _, seen := byReporter[reporter]; !seen && len(byReporter) >= maxReportersPerSubject {
+			continue
+		}
+		byReporter[reporter] = Score{PeerID: remote.PeerID, Karma: k, LastUpdated: time.Now()}
 	}
+}
+
+// ReportedKarma returns the median karma other peers have claimed for a peer,
+// and how many peers reported it. It is for display only; never use it to
+// pick providers, since a Sybil attacker controls as many reporters as it likes.
+func (r *Reputer) ReportedKarma(peerID peer.ID) (median float64, reporters int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	byReporter := r.reported[peerID]
+	if len(byReporter) == 0 {
+		return 0, 0
+	}
+	vals := make([]float64, 0, len(byReporter))
+	for _, s := range byReporter {
+		vals = append(vals, s.Karma)
+	}
+	sort.Float64s(vals)
+	return vals[len(vals)/2], len(vals)
 }
 
 // Save persists karma scores to disk
@@ -271,7 +343,7 @@ func (r *Reputer) Save() error {
 		return fmt.Errorf("failed to marshal karma scores: %w", err)
 	}
 
-	return os.WriteFile(r.persistencePath, data, 0644)
+	return os.WriteFile(r.persistencePath, data, 0600)
 }
 
 // Load loads karma scores from disk

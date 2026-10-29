@@ -5,6 +5,7 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/compushare/compushare/internal/config"
@@ -30,8 +31,20 @@ type CapabilityManifest struct {
 	RPCPort       int    `json:"rpc_port"`
 }
 
-// CapabilityStore stores and manages discovered provider capabilities
+// Limits on what the store accepts from the network, so peers flooding
+// GossipSub with fresh identities cannot exhaust memory.
+const (
+	maxStoredProviders  = 5000
+	maxManifestBytes    = 16 << 10
+	maxManifestFieldLen = 128
+	providerMaxAge      = 5 * time.Minute
+)
+
+// CapabilityStore stores and manages discovered provider capabilities.
+// It is safe for concurrent use: the GossipSub goroutine writes while the
+// orchestrator reads.
 type CapabilityStore struct {
+	mu         sync.RWMutex
 	providers  map[peer.ID]*CapabilityManifest
 	timestamps map[peer.ID]time.Time
 }
@@ -45,45 +58,71 @@ func NewCapabilityStore() *CapabilityStore {
 }
 
 // GetProviders returns all known providers
+// It returns copies, so callers cannot race with later updates.
 func (cs *CapabilityStore) GetProviders() []*CapabilityManifest {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
 	providers := make([]*CapabilityManifest, 0, len(cs.providers))
 	for _, cap := range cs.providers {
-		providers = append(providers, cap)
+		cp := *cap
+		providers = append(providers, &cp)
 	}
 	return providers
 }
 
-// UpdateProvider updates or adds a provider's capabilities
+// UpdateProvider updates or adds a provider's capabilities. New providers are
+// dropped once the store is full, after evicting stale entries.
 func (cs *CapabilityStore) UpdateProvider(peerID peer.ID, cap *CapabilityManifest) {
-	cs.providers[peerID] = cap
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if _, known := cs.providers[peerID]; !known && len(cs.providers) >= maxStoredProviders {
+		cs.cleanupLocked(providerMaxAge)
+		if len(cs.providers) >= maxStoredProviders {
+			return
+		}
+	}
+	cp := *cap
+	cs.providers[peerID] = &cp
 	cs.timestamps[peerID] = time.Now()
 }
 
 // RemoveProvider removes a provider from the store
 func (cs *CapabilityStore) RemoveProvider(peerID peer.ID) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	delete(cs.providers, peerID)
 	delete(cs.timestamps, peerID)
 }
 
 // CleanupStaleProviders removes providers that haven't advertised recently
 func (cs *CapabilityStore) CleanupStaleProviders(maxAge time.Duration) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.cleanupLocked(maxAge)
+}
+
+func (cs *CapabilityStore) cleanupLocked(maxAge time.Duration) {
 	now := time.Now()
 	for peerID, ts := range cs.timestamps {
 		if now.Sub(ts) > maxAge {
-			cs.RemoveProvider(peerID)
+			delete(cs.providers, peerID)
+			delete(cs.timestamps, peerID)
 		}
 	}
 }
 
 // FindProvidersForTask finds providers that meet resource requirements
 func (cs *CapabilityStore) FindProvidersForTask(minVRAM, minRAM, count int) []*CapabilityManifest {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
 	var candidates []*CapabilityManifest
 	for _, cap := range cs.providers {
 		if !cap.IsProvider {
 			continue
 		}
 		if cap.VRAMGB >= minVRAM && cap.RAMGB >= minRAM {
-			candidates = append(candidates, cap)
+			cp := *cap
+			candidates = append(candidates, &cp)
 		}
 	}
 	if len(candidates) > count {
@@ -162,6 +201,19 @@ func subscribeCapabilities(ctx context.Context, topic *pubsub.Topic, store *Capa
 	}
 
 	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				store.CleanupStaleProviders(providerMaxAge)
+			}
+		}
+	}()
+
+	go func() {
 		for {
 			msg, err := sub.Next(ctx)
 			if err != nil {
@@ -179,6 +231,9 @@ func subscribeCapabilities(ctx context.Context, topic *pubsub.Topic, store *Capa
 }
 
 func handleCapabilityMessage(msg *pubsub.Message, store *CapabilityStore) {
+	if len(msg.Data) > maxManifestBytes {
+		return
+	}
 	var manifest CapabilityManifest
 	if err := json.Unmarshal(msg.Data, &manifest); err != nil {
 		glog.V(4).Infof("Failed to unmarshal capability manifest: %v", err)
@@ -191,10 +246,16 @@ func handleCapabilityMessage(msg *pubsub.Message, store *CapabilityStore) {
 		return
 	}
 
-	// Validate that the sender matches the claimed peer ID (prevents spoofing)
-	if msg.ReceivedFrom != peerID {
-		glog.V(4).Infof("Capability manifest peer ID mismatch: claimed=%s, received_from=%s",
-			manifest.PeerID, msg.ReceivedFrom)
+	// The signed author must match the claimed peer ID (prevents spoofing).
+	// GetFrom is the author, verified by GossipSub's default StrictSign
+	// policy; ReceivedFrom is only the neighbour that relayed the message, so
+	// checking it dropped every manifest that travelled more than one hop.
+	if msg.GetFrom() != peerID {
+		glog.V(4).Infof("Capability manifest peer ID mismatch: claimed=%s, author=%s",
+			manifest.PeerID, msg.GetFrom())
+		return
+	}
+	if len(manifest.GPUModel) > maxManifestFieldLen || len(manifest.Region) > maxManifestFieldLen {
 		return
 	}
 
