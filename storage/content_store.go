@@ -55,10 +55,10 @@ func (cs *ContentStore) GetDataDir() string {
 // Start initializes the content store
 func (cs *ContentStore) Start(ctx context.Context) error {
 	// Ensure directories exist
-	if err := os.MkdirAll(filepath.Join(cs.dataDir, "chunks"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cs.dataDir, "chunks"), 0700); err != nil {
 		return fmt.Errorf("failed to create chunks dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(cs.dataDir, "models"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cs.dataDir, "models"), 0700); err != nil {
 		return fmt.Errorf("failed to create models dir: %w", err)
 	}
 
@@ -192,6 +192,9 @@ func (cs *ContentStore) GetModelInfo(modelID string) (*ModelInfo, error) {
 
 // GetModelPath returns the local path to a model directory
 func (cs *ContentStore) GetModelPath(modelID string) (string, error) {
+	if err := ValidateModelID(modelID); err != nil {
+		return "", err
+	}
 	path := filepath.Join(cs.dataDir, "models", modelID)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return "", fmt.Errorf("model not found: %s", modelID)
@@ -222,6 +225,9 @@ type ModelChunk struct {
 
 // LoadManifest loads a model manifest from storage
 func (cs *ContentStore) LoadManifest(modelID string) (*ModelManifest, error) {
+	if err := ValidateModelID(modelID); err != nil {
+		return nil, err
+	}
 	manifestPath := filepath.Join(cs.dataDir, "models", modelID, "manifest.json")
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -237,8 +243,11 @@ func (cs *ContentStore) LoadManifest(modelID string) (*ModelManifest, error) {
 
 // SaveManifest saves a model manifest to storage
 func (cs *ContentStore) SaveManifest(manifest *ModelManifest) error {
+	if err := ValidateModelID(manifest.ModelID); err != nil {
+		return err
+	}
 	modelDir := filepath.Join(cs.dataDir, "models", manifest.ModelID)
-	if err := os.MkdirAll(modelDir, 0755); err != nil {
+	if err := os.MkdirAll(modelDir, 0700); err != nil {
 		return fmt.Errorf("failed to create model dir: %w", err)
 	}
 

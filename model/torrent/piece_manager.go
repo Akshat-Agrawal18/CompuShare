@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -57,17 +58,39 @@ func (s *Seeder) RegisterStreamHandler(host *libp2p.Host) {
 	host.Underlying().SetStreamHandler(protocol.ID("/compushare/torrent/1.0"), s.handleStream)
 }
 
-func (s *Seeder) handleStream(stream network.Stream) {
-	defer stream.Close()
+// Limits for the seeder, which any peer can reach.
+const (
+	maxConcurrentSeeds = 8
+	seedStreamTimeout  = 2 * time.Minute
+	pieceFetchTimeout  = 2 * time.Minute
+	// maxPieceBytes bounds what a downloader buffers before hash-checking.
+	maxPieceBytes = 64 << 20
+)
 
-	// Read requested piece hash
-	buf := make([]byte, 64) // SHA-256 hash length
-	n, err := stream.Read(buf)
-	if err != nil {
-		glog.Errorf("Failed to read piece hash from stream: %v", err)
+var seedSlots = make(chan struct{}, maxConcurrentSeeds)
+
+func (s *Seeder) handleStream(stream network.Stream) {
+	select {
+	case seedSlots <- struct{}{}:
+		defer func() { <-seedSlots }()
+	default:
+		_ = stream.Reset() // busy: refuse rather than queue unbounded work
 		return
 	}
-	pieceHash := string(buf[:n])
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(seedStreamTimeout))
+
+	// Read requested piece hash: exactly 64 hex characters (SHA-256).
+	buf := make([]byte, 64)
+	if _, err := io.ReadFull(stream, buf); err != nil {
+		glog.V(2).Infof("Failed to read piece hash from stream: %v", err)
+		return
+	}
+	pieceHash := string(buf)
+	if !isHexHash(pieceHash) {
+		_ = stream.Reset()
+		return
+	}
 
 	// Handle request
 	data, err := s.HandlePieceRequest(pieceHash)
@@ -91,6 +114,14 @@ func (s *Seeder) HandlePieceRequest(pieceHash string) ([]byte, error) {
 	}
 
 	return data, nil
+}
+
+func isHexHash(h string) bool {
+	if len(h) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(h)
+	return err == nil
 }
 
 // AnnouncePiece announces that this node has a piece available for seeding.
@@ -203,6 +234,12 @@ func (pm *PieceManager) downloadLoop(ctx context.Context, download *Download) {
 			}
 			if err := pm.downloadPiece(ctx, download, piece); err != nil {
 				glog.Errorf("Failed to download piece %d: %v", piece.Index, err)
+				// Back off so a piece nobody has does not spin the CPU.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
 			}
 		}
 	}
@@ -264,21 +301,33 @@ func (pm *PieceManager) fetchPieceFromPeer(ctx context.Context, peerAddr, pieceH
 		return nil, fmt.Errorf("invalid peer ID: %w", err)
 	}
 
+	if !isHexHash(pieceHash) {
+		return nil, fmt.Errorf("invalid piece hash")
+	}
 	stream, err := pm.host.Underlying().NewStream(ctx, pid, protocol.ID("/compushare/torrent/1.0"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream: %w", err)
 	}
 	defer stream.Close()
+	// A deadline stops a seeder that trickles bytes from stalling the download,
+	// and cancelling ctx aborts the read.
+	_ = stream.SetDeadline(time.Now().Add(pieceFetchTimeout))
+	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
+	defer stop()
 
 	if _, err := stream.Write([]byte(pieceHash)); err != nil {
 		return nil, fmt.Errorf("failed to write hash to stream: %w", err)
 	}
+	if err := stream.CloseWrite(); err != nil {
+		return nil, fmt.Errorf("failed to close write side: %w", err)
+	}
 
-	// Read piece data — limit to 512 MB to prevent OOM from malicious peers
-	const maxPieceBytes = 512 << 20 // 512 MB
-	data, err := io.ReadAll(io.LimitReader(stream, maxPieceBytes))
+	data, err := io.ReadAll(io.LimitReader(stream, maxPieceBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read piece data: %w", err)
+	}
+	if len(data) > maxPieceBytes {
+		return nil, fmt.Errorf("piece larger than %d bytes", maxPieceBytes)
 	}
 	return data, nil
 }
@@ -303,31 +352,55 @@ func (pm *PieceManager) AssemblePieces(modelID, outputPath string) error {
 		return fmt.Errorf("download not completed for model %s", modelID)
 	}
 
-	out, err := os.Create(outputPath)
+	// Write to a private temp file next to the destination, then rename, so a
+	// crash or a bad piece never leaves a half-written model in place.
+	tmp, err := os.CreateTemp(filepath.Dir(outputPath), ".assemble-*")
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
-	defer out.Close()
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("failed to set output file mode: %w", err)
+	}
 
 	glog.Infof("Assembling model %s from %d pieces...", modelID, len(download.Pieces))
-	for i, piece := range download.Pieces {
-		// Assuming piece.Data holds the actual bytes. In a real highly-scaled BitTorrent
-		// implementation, piece.Data would just point to disk chunks to save RAM.
-		if len(piece.Data) == 0 {
+	// Pieces is a map: walk indexes in order, not map order.
+	for i := 0; i < len(download.Pieces); i++ {
+		piece, ok := download.Pieces[i]
+		if !ok {
+			tmp.Close()
+			return fmt.Errorf("missing piece %d", i)
+		}
+		data := piece.Data
+		if len(data) == 0 {
 			// fallback to loading from store if cleared from RAM
-			data, err := pm.store.GetChunk(piece.Hash)
+			data, err = pm.store.GetChunk(piece.Hash)
 			if err != nil {
+				tmp.Close()
 				return fmt.Errorf("missing piece data for piece %d: %w", i, err)
 			}
-			piece.Data = data
 		}
-
-		if _, err := out.Write(piece.Data); err != nil {
+		// Re-check every piece: data from the local store is not trusted either.
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != piece.Hash {
+			tmp.Close()
+			return fmt.Errorf("piece %d hash mismatch", i)
+		}
+		if _, err := tmp.Write(data); err != nil {
+			tmp.Close()
 			return fmt.Errorf("failed writing piece %d: %w", i, err)
 		}
 	}
-
-	return nil
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("failed to sync output: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close output: %w", err)
+	}
+	return os.Rename(tmpName, outputPath)
 }
 
 // VerifyGGUF checks the magic bytes of the assembled file to ensure it's a valid GGUF.
