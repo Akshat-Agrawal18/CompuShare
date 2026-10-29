@@ -1,10 +1,18 @@
 {
+  "schema_version": 2,
   "model_id": "mistral-7b-q4",
-  "version": "1.0.0",
-  "piece_size": 134217728,
-  "total_size": 4380000000,
-  "piece_hashes": [
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-  ],
-  "signature": ""
+  "version": "7b-instruct-v0.2-q4_k_m",
+  "architecture": "llama",
+  "quantization": "Q4_K_M",
+  "total_layers": 32,
+  "source": {
+    "url": "https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.2-GGUF/resolve/3a6fbf4a41a1d52e415a4958cde6856d34b2db93/mistral-7b-instruct-v0.2.Q4_K_M.gguf",
+    "repo": "TheBloke/Mistral-7B-Instruct-v0.2-GGUF",
+    "revision": "3a6fbf4a41a1d52e415a4958cde6856d34b2db93",
+    "file": "mistral-7b-instruct-v0.2.Q4_K_M.gguf"
+  },
+  "file_sha256": "3e0039fd0273fcbebb49228943b17831aadd55cbcbf56f0af00499be2040ccf9",
+  "total_size": 4368439584,
+  "piece_size": 16777216,
+  "piece_hashes": []
 }

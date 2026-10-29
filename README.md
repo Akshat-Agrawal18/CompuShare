@@ -127,6 +127,21 @@ CI runs the build, `go vet` and the tests on Linux, macOS and Windows for every 
 ./bin/consumer --interactive
 ```
 
+**Allowing consumers to use your provider**:
+
+A provider only lets peers it trusts reach its llama.cpp RPC server. By default
+nobody is allowed. Add the peer ID of each consumer you trust, one per line, to
+`~/.compushare/tunnel_allowlist` (lines starting with `#` are comments), or pass
+them on the command line:
+
+```bash
+./bin/provider --tunnel-allow 12D3KooW...,12D3KooW...
+```
+
+Peer IDs are checked by libp2p's encrypted handshake, so they cannot be faked.
+Each allowed peer is also limited to a few open tunnels and a capped connection
+rate.
+
 **Consumer CLI options**:
 ```bash
 ./bin/consumer --model tinyllama-1b --max-tokens 256 "Hello, explain AI"
@@ -183,9 +198,20 @@ compushare/
 - Statistical sampling: 5% of pipelines re-verified
 - Karma penalty for failures
 
+### Provider Hardening
+- llama.cpp's RPC server binds to 127.0.0.1 and is reachable only through the
+  `/compushare/tunnel/2.0.0` protocol, which refuses any peer not on the
+  provider's allowlist before touching the RPC server
+- Per-peer and total tunnel limits, plus a per-peer connection rate limit
+- The llama.cpp release is pinned (`execution/llamacpp/release.go`); each
+  archive's SHA-256 is checked before it is unpacked, and the installed files are
+  re-checked on every start
+- Model manifests pin the upstream file's SHA-256, size and repository revision
+  (`storage/manifests/`)
+
 ### DoS Prevention
 - GossipSub peer scoring
-- Per-peer rate limiting
+- Per-peer tunnel rate limiting
 - Circuit relay quotas
 
 ## Karma System

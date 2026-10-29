@@ -129,7 +129,7 @@ func (o *Orchestrator) RequestInference(ctx context.Context, req *InferenceReque
 		}
 
 		// Open network tunnel to their sidecar port
-		localPort, err := tunnel.OpenTunnel(ctx, o.host, stage.ProviderID.String())
+		localPort, err := tunnel.OpenTunnel(ctx, o.host.Underlying(), stage.ProviderID)
 		if err != nil {
 			glog.Warningf("Failed to open tunnel to %s: %v", stage.ProviderID, err)
 			continue

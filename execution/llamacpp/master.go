@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/golang/glog"
@@ -23,37 +22,27 @@ type RPCTarget struct {
 
 // Master manages the llama-cli orchestration process.
 type Master struct {
+	installer  *Installer
 	binaryPath string
 }
 
-// NewMaster creates a new master orchestrator instance.
+// NewMaster creates a new master orchestrator instance. It uses llama-cli from
+// the same pinned llama.cpp release as the providers' RPC server, because the
+// RPC wire format must match on both ends.
 func NewMaster(dataDir string) *Master {
-	binName := "llama-cli"
-	if os.PathSeparator == '\\' {
-		binName = "llama-cli.exe"
-	}
-	return &Master{
-		binaryPath: filepath.Join(dataDir, "bin", binName),
-	}
+	inst := NewInstaller(dataDir)
+	return &Master{installer: inst, binaryPath: inst.CLIPath()}
 }
 
-// EnsureBinary downloads or ensures the llama-cli binary exists.
-// Same logic conceptually as DownloadBinary for sidecar, simplified for MVP.
-func (m *Master) EnsureBinary() error {
-	if _, err := os.Stat(m.binaryPath); err == nil {
-		return nil
-	}
-
-	// For MVP, we presume the user has downloaded llama-cli if they are acting as the consumer
-	// or we would use DownloadBinary logic here extending the github asset fetcher.
-	// We'll instruct users to place it in the bin folder if it auto-download fails.
-	glog.Warningf("llama-cli binary not found at %s. Please ensure it's installed for consumer mode.", m.binaryPath)
-	return nil
+// EnsureBinary installs the pinned, checksum-verified llama.cpp release if it
+// is missing or fails verification.
+func (m *Master) EnsureBinary(ctx context.Context) error {
+	return m.installer.Install(ctx)
 }
 
 // Run executes the inference prompt distributed across the target RPC nodes.
 func (m *Master) Run(ctx context.Context, modelPath, prompt string, targets []RPCTarget, tokenCallback func(string)) error {
-	if err := m.EnsureBinary(); err != nil {
+	if err := m.EnsureBinary(ctx); err != nil {
 		return err
 	}
 
