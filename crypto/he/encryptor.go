@@ -128,22 +128,12 @@ func EncryptInput(plaintext string, pubKey *PublicKey) ([]byte, error) {
 func DecryptOutput(ciphertext []byte, secretKey *SecretKey) ([]byte, error) {
 	params := secretKey.params
 
-	// Deserialize the self-contained ciphertext
-	container, err := unmarshalCiphertext(ciphertext)
+	// Decrypt under the key's own parameters; a ciphertext from a provider
+	// that claims different parameters is rejected, not trusted.
+	container, err := loadForDecrypt(ciphertext, secretKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to deserialize ciphertext: %w", err)
+		return nil, err
 	}
-
-	// Restore CKKS parameters from the container
-	ctParams, err := container.getParams()
-	if err != nil {
-		return nil, fmt.Errorf("failed to restore CKKS parameters: %w", err)
-	}
-
-	// Use the ciphertext's own parameters for decryption since they
-	// may differ from the consumer's key parameters (e.g. if the
-	// ciphertext was produced by a provider with different settings)
-	params = ctParams
 
 	// Decrypt the ciphertext
 	decryptor := rlwe.NewDecryptor(params, secretKey.sk)
@@ -202,16 +192,10 @@ func EncryptVector(values []float64, pubKey *PublicKey) ([]byte, error) {
 func DecryptVector(ciphertext []byte, secretKey *SecretKey) ([]float64, error) {
 	params := secretKey.params
 
-	container, err := unmarshalCiphertext(ciphertext)
+	container, err := loadForDecrypt(ciphertext, secretKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to deserialize ciphertext: %w", err)
+		return nil, err
 	}
-
-	ctParams, err := container.getParams()
-	if err != nil {
-		return nil, fmt.Errorf("failed to restore CKKS parameters: %w", err)
-	}
-	params = ctParams
 
 	decryptor := rlwe.NewDecryptor(params, secretKey.sk)
 	pt := decryptor.DecryptNew(container.Ciphertext)
@@ -258,11 +242,11 @@ func NewEvaluator(evalKeys *EvaluationKeys) *Evaluator {
 // Add performs homomorphic addition of two CKKS ciphertexts.
 // Result[i] = left[i] + right[i] for all encrypted slots.
 func (e *Evaluator) Add(left, right []byte) ([]byte, error) {
-	leftContainer, err := unmarshalCiphertext(left)
+	leftContainer, err := e.loadCiphertext(left)
 	if err != nil {
 		return nil, fmt.Errorf("failed to deserialize left operand: %w", err)
 	}
-	rightContainer, err := unmarshalCiphertext(right)
+	rightContainer, err := e.loadCiphertext(right)
 	if err != nil {
 		return nil, fmt.Errorf("failed to deserialize right operand: %w", err)
 	}
@@ -280,11 +264,11 @@ func (e *Evaluator) Add(left, right []byte) ([]byte, error) {
 // Note: without relinearization, the result has degree 2 (higher storage cost
 // but correct values). The evaluator includes a relinearization key by default.
 func (e *Evaluator) Multiply(left, right []byte) ([]byte, error) {
-	leftContainer, err := unmarshalCiphertext(left)
+	leftContainer, err := e.loadCiphertext(left)
 	if err != nil {
 		return nil, fmt.Errorf("failed to deserialize left operand: %w", err)
 	}
-	rightContainer, err := unmarshalCiphertext(right)
+	rightContainer, err := e.loadCiphertext(right)
 	if err != nil {
 		return nil, fmt.Errorf("failed to deserialize right operand: %w", err)
 	}
@@ -301,7 +285,7 @@ func (e *Evaluator) Multiply(left, right []byte) ([]byte, error) {
 // Positive steps rotate left, negative steps rotate right.
 // Requires pre-generated galois keys for the rotation amount.
 func (e *Evaluator) Rotate(ct []byte, steps int) ([]byte, error) {
-	container, err := unmarshalCiphertext(ct)
+	container, err := e.loadCiphertext(ct)
 	if err != nil {
 		return nil, fmt.Errorf("failed to deserialize ciphertext: %w", err)
 	}

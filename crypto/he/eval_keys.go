@@ -113,6 +113,9 @@ func (ek *EvaluationKeys) UnmarshalBinary(data []byte) error {
 	if err := params.UnmarshalBinary(data[offset : offset+int(paramLen)]); err != nil {
 		return fmt.Errorf("failed to unmarshal params: %w", err)
 	}
+	if err := checkAllowedParameters(params); err != nil {
+		return err
+	}
 	ek.params = params
 	offset += int(paramLen)
 
@@ -138,6 +141,12 @@ func (ek *EvaluationKeys) UnmarshalBinary(data []byte) error {
 	}
 	gkCount := uint32(data[offset])<<24 | uint32(data[offset+1])<<16 | uint32(data[offset+2])<<8 | uint32(data[offset+3])
 	offset += 4
+	// Each key needs at least a 4-byte length, so the count can never exceed
+	// what is left. Checking first stops a forged count from forcing a huge
+	// allocation before any key is read.
+	if gkCount > maxGaloisKeys || uint64(gkCount) > uint64(len(data)-offset)/4 {
+		return fmt.Errorf("galois key count %d is too large", gkCount)
+	}
 
 	ek.GaloisKeys = make([]*rlwe.GaloisKey, gkCount)
 	for i := uint32(0); i < gkCount; i++ {
