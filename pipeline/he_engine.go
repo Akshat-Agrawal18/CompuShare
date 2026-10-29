@@ -43,6 +43,9 @@ func (h *HEEngine) ExecuteLayer(ctx context.Context, layerRange LayerRange, encr
 	currentActivations := encryptedInput
 
 	for l := layerRange.StartLayer; l <= layerRange.EndLayer; l++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Mock operations: Let's do an Add.
 		// Real model would load weights and do Vector Multiply + Add.
 		var err error

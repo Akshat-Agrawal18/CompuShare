@@ -4,10 +4,8 @@ package pipeline
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -37,7 +35,7 @@ type Orchestrator struct {
 	caps        *discovery.CapabilityStore
 	verifier    *verification.Verifier
 	cpStore     *CheckpointStore
-	pendingReqs map[string]*InferenceRequest
+	pendingReqs map[string]*pendingRequest
 	mu          sync.RWMutex
 }
 
@@ -50,7 +48,7 @@ func NewOrchestrator(host *libp2p.Host, store *storage.ContentStore, reputer *ka
 		caps:        discovery.NewCapabilityStore(),
 		verifier:    verification.NewVerifier(host, reputer),
 		cpStore:     NewCheckpointStore(),
-		pendingReqs: make(map[string]*InferenceRequest),
+		pendingReqs: make(map[string]*pendingRequest),
 	}
 	o.verifier.SetReExecuter(o)
 	return o
@@ -101,6 +99,12 @@ type InferenceResult struct {
 // RequestInference connects to providers via tunnels and runs the inference orchestrator.
 func (o *Orchestrator) RequestInference(ctx context.Context, req *InferenceRequest) (*InferenceResult, error) {
 	startTime := time.Now()
+
+	// Tunnels opened below listen on local ports until this ctx ends, so
+	// scope it to the request; otherwise every request leaked a listener
+	// that any local process could use to reach the provider as us.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	// Step 1: Find available providers
 	providers := o.findBestProviders(req.NumProviders)
@@ -180,9 +184,7 @@ func (o *Orchestrator) RequestInference(ctx context.Context, req *InferenceReque
 		ExecutionTimeMs: execTime,
 	}
 
-	o.mu.Lock()
-	o.pendingReqs[req.RequestID] = req
-	o.mu.Unlock()
+	o.rememberRequest(req)
 
 	return result, nil
 }
@@ -190,7 +192,7 @@ func (o *Orchestrator) RequestInference(ctx context.Context, req *InferenceReque
 // ReRequestInference implements the verification.ReExecuter interface for statistical sampling.
 func (o *Orchestrator) ReRequestInference(ctx context.Context, requestID string) (*verification.ConsensusResult, error) {
 	o.mu.RLock()
-	req, ok := o.pendingReqs[requestID]
+	pending, ok := o.pendingReqs[requestID]
 	o.mu.RUnlock()
 
 	if !ok {
@@ -198,6 +200,7 @@ func (o *Orchestrator) ReRequestInference(ctx context.Context, requestID string)
 	}
 
 	// Just execute the pipeline again with a completely new request ID to avoid endless loops
+	req := pending.req
 	newReq := *req
 	newReq.RequestID = fmt.Sprintf("%s-reexec-%d", req.RequestID, time.Now().UnixNano())
 
@@ -236,6 +239,40 @@ func (o *Orchestrator) ReRequestInference(ctx context.Context, requestID string)
 		ProvidersUsed:     providerIDs,
 		ConsensusAchieved: true,
 	}, nil
+}
+
+// pendingRequest is a finished request kept briefly for re-execution checks.
+type pendingRequest struct {
+	req  *InferenceRequest
+	when time.Time
+}
+
+// Requests (prompts and secret keys included) are kept only briefly and in
+// bounded number, rather than for the life of the process.
+const (
+	pendingRequestTTL = 10 * time.Minute
+	maxPendingReqs    = 64
+)
+
+func (o *Orchestrator) rememberRequest(req *InferenceRequest) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := time.Now()
+	var oldestID string
+	var oldest time.Time
+	for id, p := range o.pendingReqs {
+		if now.Sub(p.when) > pendingRequestTTL {
+			delete(o.pendingReqs, id)
+			continue
+		}
+		if oldestID == "" || p.when.Before(oldest) {
+			oldestID, oldest = id, p.when
+		}
+	}
+	if len(o.pendingReqs) >= maxPendingReqs && oldestID != "" {
+		delete(o.pendingReqs, oldestID)
+	}
+	o.pendingReqs[req.RequestID] = &pendingRequest{req: req, when: now}
 }
 
 // findBestProviders selects the best available providers for inference
@@ -281,6 +318,12 @@ func (o *Orchestrator) executePipeline(
 	activations := encryptedInput
 	providerIDs := make([]peer.ID, 0, len(alloc.Stages))
 
+	// Serialize the evaluation keys once, not once per stage and retry.
+	evalKeysBytes, err := req.EvaluationKeys.MarshalBinary()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to marshal evaluation keys: %w", err)
+	}
+
 	startIndex := 0
 	if cp, ok := o.cpStore.LoadCheckpoint(req.RequestID); ok {
 		for i, stage := range alloc.Stages {
@@ -316,7 +359,7 @@ func (o *Orchestrator) executePipeline(
 		var next []byte
 		var err error
 		for attempt := 0; attempt < maxRetries; attempt++ {
-			next, err = o.executeStage(ctx, stage, req, activations)
+			next, err = o.executeStage(ctx, stage, req.ModelID, evalKeysBytes, activations)
 			if err == nil {
 				break
 			}
@@ -362,45 +405,51 @@ func (o *Orchestrator) connectToProvider(ctx context.Context, providerID peer.ID
 func (o *Orchestrator) executeStage(
 	ctx context.Context,
 	stage PipelineStage,
-	req *InferenceRequest,
+	modelID string,
+	evalKeysBytes []byte,
 	input []byte,
 ) ([]byte, error) {
-	stream, err := o.host.Underlying().NewStream(ctx, stage.ProviderID,
-		protocol.ID("/compushare/inference/1.0"))
+	ctx, cancel := context.WithTimeout(ctx, stageTimeout)
+	defer cancel()
+
+	stream, err := o.host.Underlying().NewStream(ctx, stage.ProviderID, protocol.ID(InferenceProtocolID))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open stream: %w", err)
 	}
 	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(stageTimeout))
+	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
+	defer stop()
 
-	// 1. Prepare and write stage request as a single JSON object
-	// Serialize evaluation keys
-	evalKeysBytes, err := req.EvaluationKeys.MarshalBinary()
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal evaluation keys: %w", err)
-	}
-
-	requestPayload := map[string]interface{}{
-		"model_id":     req.ModelID,
-		"start_layer":  stage.StartLayer,
-		"end_layer":    stage.EndLayer,
-		"encrypted_in": base64.StdEncoding.EncodeToString(input),
-		"eval_keys":    base64.StdEncoding.EncodeToString(evalKeysBytes),
-	}
-	requestData, err := json.Marshal(requestPayload)
+	requestData, err := json.Marshal(stageRequest{
+		ModelID:     modelID,
+		StartLayer:  stage.StartLayer,
+		EndLayer:    stage.EndLayer,
+		EncryptedIn: input,
+		EvalKeys:    evalKeysBytes,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+	if len(requestData) > maxStageRequestBytes {
+		return nil, fmt.Errorf("stage request is %d bytes, over the %d byte limit", len(requestData), maxStageRequestBytes)
 	}
 	if _, err := stream.Write(requestData); err != nil {
 		return nil, fmt.Errorf("failed to write request to stream: %w", err)
 	}
+	// Half-close so the provider's read sees EOF. Without this both sides
+	// waited on each other until the stream died.
+	if err := stream.CloseWrite(); err != nil {
+		return nil, fmt.Errorf("failed to close write side: %w", err)
+	}
 
-	// 3. Read encrypted output activations — limit to 64 MB (max expected activation size)
-	const maxResponseBytes = 64 << 20 // 64 MB
-	output, err := io.ReadAll(io.LimitReader(stream, maxResponseBytes))
+	output, err := readLimited(stream, maxStageResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read output from stream: %w", err)
 	}
-
+	if len(output) == 0 {
+		return nil, fmt.Errorf("provider returned no output")
+	}
 	return output, nil
 }
 

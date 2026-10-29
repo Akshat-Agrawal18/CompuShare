@@ -3,9 +3,7 @@ package pipeline
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/compushare/compushare/karma"
@@ -56,75 +54,67 @@ func (e *Executor) Start(ctx context.Context) error {
 }
 
 func (e *Executor) registerInferenceHandler(ctx context.Context) error {
-	e.host.Underlying().SetStreamHandler(protocol.ID("/compushare/inference/1.0"), e.handleInferenceStream)
+	e.host.Underlying().SetStreamHandler(protocol.ID(InferenceProtocolID), e.handleInferenceStream)
 	return nil
 }
 
+// stageSlots bounds concurrent stages: HE evaluation is CPU-heavy and any peer
+// can open a stream.
+var stageSlots = make(chan struct{}, maxConcurrentStages)
+
 func (e *Executor) handleInferenceStream(stream network.Stream) {
+	select {
+	case stageSlots <- struct{}{}:
+		defer func() { <-stageSlots }()
+	default:
+		_ = stream.Reset()
+		return
+	}
 	defer stream.Close()
 
-	// Use a background context for inference; cancelled via stream.Reset on shutdown.
-	// Note: libp2p network.Stream does not expose a Context() method.
-	ctx := context.Background()
+	// A panic while handling peer input must not kill the provider process.
+	defer func() {
+		if r := recover(); r != nil {
+			glog.Errorf("Inference handler panic from %s: %v", stream.Conn().RemotePeer(), r)
+			_ = stream.Reset()
+		}
+	}()
 
-	// 1. Read request — limit to 4 MB to prevent OOM from malicious peers
-	const maxRequestBytes = 4 << 20 // 4 MB
-	requestData, err := io.ReadAll(io.LimitReader(stream, maxRequestBytes))
+	ctx, cancel := context.WithTimeout(context.Background(), stageTimeout)
+	defer cancel()
+	_ = stream.SetDeadline(time.Now().Add(stageTimeout))
+
+	// 1. Read the request: the consumer half-closes after writing it.
+	requestData, err := readLimited(stream, maxStageRequestBytes)
 	if err != nil {
-		glog.Errorf("Failed to read inference request: %v", err)
+		glog.Warningf("Failed to read inference request: %v", err)
+		_ = stream.Reset()
 		return
 	}
 
-	// 2. Parse request (simple JSON)
-	var request map[string]interface{}
-	if err := json.Unmarshal(requestData, &request); err != nil {
-		glog.Errorf("Failed to parse request: %v", err)
-		return
-	}
-
-	// 3. Extract parameters safely — unguarded type assertions would panic on malformed input
-	modelID, ok := request["model_id"].(string)
-	if !ok || modelID == "" {
-		glog.Errorf("Missing or invalid model_id in request")
-		return
-	}
-	startLayerF, ok := request["start_layer"].(float64)
-	if !ok {
-		glog.Errorf("Missing or invalid start_layer in request")
-		return
-	}
-	endLayerF, ok := request["end_layer"].(float64)
-	if !ok {
-		glog.Errorf("Missing or invalid end_layer in request")
-		return
-	}
-	encryptedInStr, ok := request["encrypted_in"].(string)
-	if !ok {
-		glog.Errorf("Missing or invalid encrypted_in in request")
-		return
-	}
-	evalKeysStr, ok := request["eval_keys"].(string)
-	if !ok {
-		glog.Errorf("Missing or invalid eval_keys in request")
+	// 2. Parse and validate.
+	req, err := decodeStageRequest(requestData)
+	if err != nil {
+		glog.Warningf("Rejected inference request from %s: %v", stream.Conn().RemotePeer(), err)
+		_ = stream.Reset()
 		return
 	}
 
 	layerRange := LayerRange{
-		ModelID:    modelID,
-		StartLayer: int(startLayerF),
-		EndLayer:   int(endLayerF),
+		ModelID:    req.ModelID,
+		StartLayer: req.StartLayer,
+		EndLayer:   req.EndLayer,
 	}
-	encryptedInput := []byte(encryptedInStr)
-	evalKeysBytes := []byte(evalKeysStr)
 
-	// 4. Execute using the stream's context — cancels if peer disconnects
-	encryptedOutput, err := e.ExecuteLayer(ctx, layerRange, encryptedInput, evalKeysBytes)
+	// 3. Execute.
+	encryptedOutput, err := e.ExecuteLayer(ctx, layerRange, req.EncryptedIn, req.EvalKeys)
 	if err != nil {
 		glog.Errorf("Inference execution failed: %v", err)
+		_ = stream.Reset()
 		return
 	}
 
-	// 5. Send output back
+	// 4. Send output back; Close (deferred) signals EOF to the consumer.
 	if _, err := stream.Write(encryptedOutput); err != nil {
 		glog.Errorf("Failed to write output to stream: %v", err)
 	}

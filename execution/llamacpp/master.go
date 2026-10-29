@@ -53,9 +53,28 @@ func (m *Master) Run(ctx context.Context, modelPath, prompt string, targets []RP
 	}
 	rpcFlag := strings.Join(rpcServers, ",")
 
+	// Pass the prompt in a user-only temp file, not on the command line where
+	// any local user can read it from the process list.
+	promptFile, err := os.CreateTemp("", "compushare-prompt-*")
+	if err != nil {
+		return fmt.Errorf("failed to create prompt file: %w", err)
+	}
+	defer os.Remove(promptFile.Name())
+	if err := promptFile.Chmod(0600); err != nil {
+		promptFile.Close()
+		return fmt.Errorf("failed to secure prompt file: %w", err)
+	}
+	if _, err := promptFile.WriteString(prompt); err != nil {
+		promptFile.Close()
+		return fmt.Errorf("failed to write prompt file: %w", err)
+	}
+	if err := promptFile.Close(); err != nil {
+		return fmt.Errorf("failed to close prompt file: %w", err)
+	}
+
 	args := []string{
 		"-m", modelPath,
-		"-p", prompt,
+		"-f", promptFile.Name(),
 		"-n", "512", // Generate up to 512 tokens
 		"--rpc", rpcFlag,
 		// Split logic varies by llama.cpp version; traditionally it auto-distributes
@@ -65,7 +84,8 @@ func (m *Master) Run(ctx context.Context, modelPath, prompt string, targets []RP
 		"--ctx-size", "2048",
 	}
 
-	glog.Infof("Executing distributed inference: %s %v", m.binaryPath, args)
+	// Never log the prompt: glog files are readable by other local users.
+	glog.Infof("Executing distributed inference: %s (model %s, %d RPC targets)", m.binaryPath, modelPath, len(targets))
 	cmd := exec.CommandContext(ctx, m.binaryPath, args...)
 
 	// Connect stdout to read streaming tokens

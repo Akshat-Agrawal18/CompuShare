@@ -5,7 +5,9 @@ package libp2p
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -71,13 +73,19 @@ func NewHost(ctx context.Context, cfg *config.Config) (*Host, error) {
 func loadOrCreateIdentity(dataDir string) (crypto.PrivKey, error) {
 	keyPath := filepath.Join(dataDir, "node.key")
 
-	// Try to load existing key
-	if data, err := os.ReadFile(keyPath); err == nil {
+	// Load an existing key. Only a missing file means "first run"; any other
+	// read error is returned, so a transient failure never replaces the
+	// node's identity (and with it its allowlist entries and karma).
+	data, err := os.ReadFile(keyPath)
+	if err == nil {
 		privKey, err := crypto.UnmarshalPrivateKey(data)
 		if err != nil {
 			return nil, fmt.Errorf("failed to unmarshal stored key: %w", err)
 		}
 		return privKey, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("failed to read identity key: %w", err)
 	}
 
 	// Generate a new Ed25519 identity (as specified in the README)
@@ -86,16 +94,44 @@ func loadOrCreateIdentity(dataDir string) (crypto.PrivKey, error) {
 		return nil, fmt.Errorf("failed to generate Ed25519 key: %w", err)
 	}
 
-	// Persist the key with user-only permissions
-	data, err := crypto.MarshalPrivateKey(privKey)
+	data, err = crypto.MarshalPrivateKey(privKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal key: %w", err)
 	}
-	if err := os.WriteFile(keyPath, data, 0600); err != nil {
+	// Write user-only to a temp file and rename, so a crash cannot leave a
+	// truncated key; O_EXCL on the final name is not needed since rename is
+	// atomic and we only get here when no key exists.
+	tmp, err := os.CreateTemp(dataDir, ".node.key-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create identity key: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("failed to set identity key mode: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
 		return nil, fmt.Errorf("failed to write identity key: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("failed to sync identity key: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close identity key: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), keyPath); err != nil {
+		return nil, fmt.Errorf("failed to store identity key: %w", err)
 	}
 
 	return privKey, nil
+}
+
+// Wrap adapts an existing libp2p host. It is used by tests that build hosts
+// on an in-memory network.
+func Wrap(h host.Host) *Host {
+	return &Host{host: h}
 }
 
 // PeerID returns the node's peer ID
