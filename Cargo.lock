@@ -621,6 +621,22 @@ dependencies = [
 [[package]]
 name = "cs-node"
 version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "cs-engine-host",
+ "cs-identity",
+ "cs-models",
+ "cs-net",
+ "cs-proto",
+ "futures",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "cs-proto"

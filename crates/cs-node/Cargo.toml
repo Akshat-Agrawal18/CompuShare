@@ -1,11 +1,30 @@
 [package]
 name = "cs-node"
+description = "CompuShare v2 node logic: provider service, placement, routing, sampling, consumer pipeline with failover and audits."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# Inherits libp2p's MSRV through cs-net.
+rust-version = "1.88"
 
 [dependencies]
+cs-proto.workspace = true
+cs-identity.workspace = true
+cs-models.workspace = true
+cs-engine-host.workspace = true
+cs-net = { path = "../cs-net" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+futures.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

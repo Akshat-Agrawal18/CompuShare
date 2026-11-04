@@ -1,0 +1,274 @@
+#include "blocks.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+#include "log.hpp"
+
+namespace cs {
+
+using proto::ErrorCode;
+
+namespace {
+std::string blk(uint32_t il, const char* name) {
+    return "blk." + std::to_string(il) + "." + name;
+}
+
+ggml_tensor* add_bias(ggml_context* ctx, ggml_tensor* x, ggml_tensor* b) {
+    return b == nullptr ? x : ggml_add(ctx, x, b);
+}
+}  // namespace
+
+BlocksModel::Session::~Session() {
+    if (buf != nullptr) ggml_backend_buffer_free(buf);
+    if (ctx != nullptr) ggml_free(ctx);
+}
+
+BlocksModel::BlocksModel(const GgufFile& f, const HParams& hp, uint32_t layer_start,
+                         uint32_t layer_end, const BlocksLimits& limits, Compute& compute)
+    : hp_(hp),
+      layer_start_(layer_start),
+      layer_end_(layer_end),
+      limits_(limits),
+      compute_(compute),
+      weights_(compute.weight_buffer_type(), tensors_for(layer_end - layer_start)) {
+    const int64_t E = hp_.n_embd;
+    const int64_t Q = hp_.n_embd_q();
+    const int64_t KV = hp_.n_embd_kv();
+    const int64_t F = hp_.n_ff;
+    using K = TensorKind;
+
+    rope_freqs_ = weights_.add(f, "rope_freqs.weight", {hp_.head_dim / 2}, K::Vector, false);
+
+    layers_.resize(layer_end_ - layer_start_);
+    for (uint32_t il = layer_start_; il < layer_end_; ++il) {
+        Layer& L = layers_[il - layer_start_];
+        L.attn_norm = weights_.add(f, blk(il, "attn_norm.weight"), {E}, K::Vector, true);
+        L.wqkv = weights_.add(f, blk(il, "attn_qkv.weight"), {E, Q + 2 * KV}, K::Matrix, false);
+        if (L.wqkv != nullptr) {
+            L.bqkv = weights_.add(f, blk(il, "attn_qkv.bias"), {Q + 2 * KV}, K::Vector, false);
+        } else {
+            L.wq = weights_.add(f, blk(il, "attn_q.weight"), {E, Q}, K::Matrix, true);
+            L.wk = weights_.add(f, blk(il, "attn_k.weight"), {E, KV}, K::Matrix, true);
+            L.wv = weights_.add(f, blk(il, "attn_v.weight"), {E, KV}, K::Matrix, true);
+        }
+        if (L.bqkv == nullptr) {
+            L.bq = weights_.add(f, blk(il, "attn_q.bias"), {Q}, K::Vector, false);
+            L.bk = weights_.add(f, blk(il, "attn_k.bias"), {KV}, K::Vector, false);
+            L.bv = weights_.add(f, blk(il, "attn_v.bias"), {KV}, K::Vector, false);
+        }
+        L.wo = weights_.add(f, blk(il, "attn_output.weight"), {Q, E}, K::Matrix, true);
+        L.bo = weights_.add(f, blk(il, "attn_output.bias"), {E}, K::Vector, false);
+        L.ffn_norm = weights_.add(f, blk(il, "ffn_norm.weight"), {E}, K::Vector, true);
+        L.gate = weights_.add(f, blk(il, "ffn_gate.weight"), {E, F}, K::Matrix, true);
+        L.up = weights_.add(f, blk(il, "ffn_up.weight"), {E, F}, K::Matrix, true);
+        L.down = weights_.add(f, blk(il, "ffn_down.weight"), {F, E}, K::Matrix, true);
+        L.gate_b = weights_.add(f, blk(il, "ffn_gate.bias"), {F}, K::Vector, false);
+        L.up_b = weights_.add(f, blk(il, "ffn_up.bias"), {F}, K::Vector, false);
+        L.down_b = weights_.add(f, blk(il, "ffn_down.bias"), {E}, K::Vector, false);
+    }
+    weights_.load(f);
+}
+
+BlocksModel::~BlocksModel() = default;
+
+uint64_t BlocksModel::kv_bytes_for(uint32_t n_ctx) const {
+    const uint64_t row = ggml_row_size(GGML_TYPE_F16, hp_.n_embd_kv());
+    return uint64_t(layers_.size()) * 2u * row * n_ctx;
+}
+
+void BlocksModel::open_session(const proto::SessionId& id, uint32_t n_ctx) {
+    if (sessions_.count(id) != 0) fail(ErrorCode::BadState, "session already exists");
+    if (n_ctx == 0 || n_ctx > limits_.n_ctx_max) {
+        fail(ErrorCode::BadArg, "n_ctx " + std::to_string(n_ctx) + " outside [1, " +
+                                    std::to_string(limits_.n_ctx_max) + "]");
+    }
+    if (sessions_.size() >= limits_.max_sessions) {
+        fail(ErrorCode::Budget, "max_sessions (" + std::to_string(limits_.max_sessions) +
+                                    ") reached");
+    }
+    const uint64_t need = kv_bytes_for(n_ctx);
+    if (need > limits_.kv_budget_bytes || kv_used_ > limits_.kv_budget_bytes - need) {
+        fail(ErrorCode::Budget, "KV budget exceeded: need " + std::to_string(need) +
+                                    " bytes, " +
+                                    std::to_string(limits_.kv_budget_bytes - kv_used_) +
+                                    " available");
+    }
+
+    auto s = std::make_unique<Session>();
+    s->n_ctx = n_ctx;
+    s->bytes = need;
+    ggml_init_params p{};
+    p.mem_size = ggml_tensor_overhead() * (2 * layers_.size() + 1);
+    p.no_alloc = true;
+    s->ctx = ggml_init(p);
+    if (s->ctx == nullptr) fail(ErrorCode::Internal, "ggml_init failed");
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        s->k.push_back(ggml_new_tensor_2d(s->ctx, GGML_TYPE_F16, hp_.n_embd_kv(), n_ctx));
+        // V is stored transposed: one row of n_ctx positions per channel.
+        s->v.push_back(ggml_new_tensor_2d(s->ctx, GGML_TYPE_F16, n_ctx, hp_.n_embd_kv()));
+    }
+    s->buf = ggml_backend_alloc_ctx_tensors_from_buft(s->ctx, compute_.kv_buffer_type());
+    if (s->buf == nullptr) fail(ErrorCode::Budget, "cannot allocate KV cache memory");
+    ggml_backend_buffer_set_usage(s->buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    ggml_backend_buffer_clear(s->buf, 0);
+    kv_used_ += need;
+    sessions_.emplace(id, std::move(s));
+}
+
+void BlocksModel::close_session(const proto::SessionId& id) {
+    auto it = sessions_.find(id);
+    if (it == sessions_.end()) fail(ErrorCode::BadState, "unknown session");
+    kv_used_ -= it->second->bytes;
+    sessions_.erase(it);
+}
+
+BlocksModel::Session& BlocksModel::get(const proto::SessionId& id) {
+    auto it = sessions_.find(id);
+    if (it == sessions_.end()) fail(ErrorCode::BadState, "unknown session");
+    return *it->second;
+}
+
+uint32_t BlocksModel::session_length(const proto::SessionId& id) const {
+    auto it = sessions_.find(id);
+    if (it == sessions_.end()) fail(ErrorCode::BadState, "unknown session");
+    return it->second->len;
+}
+
+void BlocksModel::forward(const proto::SessionId& id, uint32_t pos, const float* in,
+                          uint32_t n_tokens, float* out) {
+    Session& s = get(id);
+    if (pos > s.len) {
+        fail(ErrorCode::BadArg, "pos " + std::to_string(pos) + " > session length " +
+                                    std::to_string(s.len));
+    }
+    if (n_tokens == 0 || uint64_t(pos) + n_tokens > s.n_ctx) {
+        fail(ErrorCode::Budget, "pos + n_tokens = " + std::to_string(uint64_t(pos) + n_tokens) +
+                                    " exceeds session n_ctx " + std::to_string(s.n_ctx));
+    }
+    s.len = pos;  // truncate (no-op when pos == len)
+    const size_t E = hp_.n_embd;
+    for (uint32_t off = 0; off < n_tokens; off += kUbatch) {
+        const uint32_t n = std::min(kUbatch, n_tokens - off);
+        run_ubatch(s, pos + off, in + size_t(off) * E, n, out + size_t(off) * E);
+        s.len = pos + off + n;
+    }
+}
+
+void BlocksModel::run_ubatch(Session& s, uint32_t pos, const float* in, uint32_t n, float* out) {
+    const int64_t E = hp_.n_embd;
+    const int64_t D = hp_.head_dim;
+    const int64_t H = hp_.n_head;
+    const int64_t HKV = hp_.n_head_kv;
+    const int64_t Q = hp_.n_embd_q();
+    const int64_t KV = hp_.n_embd_kv();
+    const int64_t n_kv = int64_t(pos) + n;
+    const size_t f16 = ggml_type_size(GGML_TYPE_F16);
+
+    Compute::Graph g = compute_.begin_graph();
+    struct GraphGuard {
+        Compute& c;
+        Compute::Graph& g;
+        ~GraphGuard() { c.end_graph(g); }
+    } guard{compute_, g};
+    ggml_context* ctx = g.ctx;
+
+    ggml_tensor* x_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n);
+    ggml_set_name(x_in, "x_in");
+    ggml_set_input(x_in);
+    ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+    ggml_set_name(inp_pos, "pos");
+    ggml_set_input(inp_pos);
+    ggml_tensor* mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n);
+    ggml_set_name(mask, "kq_mask");
+    ggml_set_input(mask);
+
+    ggml_tensor* x = x_in;
+    for (size_t li = 0; li < layers_.size(); ++li) {
+        const Layer& L = layers_[li];
+        ggml_tensor* kc = s.k[li];
+        ggml_tensor* vc = s.v[li];
+
+        ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp_.rms_eps), L.attn_norm);
+
+        ggml_tensor *q = nullptr, *k = nullptr, *v = nullptr;
+        if (L.wqkv != nullptr) {
+            ggml_tensor* qkv = add_bias(ctx, ggml_mul_mat(ctx, L.wqkv, cur), L.bqkv);
+            q = ggml_cont(ctx, ggml_view_2d(ctx, qkv, Q, n, qkv->nb[1], 0));
+            k = ggml_cont(ctx, ggml_view_2d(ctx, qkv, KV, n, qkv->nb[1], ggml_row_size(qkv->type, Q)));
+            v = ggml_cont(ctx, ggml_view_2d(ctx, qkv, KV, n, qkv->nb[1], ggml_row_size(qkv->type, Q + KV)));
+            q = add_bias(ctx, q, L.bq);
+            k = add_bias(ctx, k, L.bk);
+            v = add_bias(ctx, v, L.bv);
+        } else {
+            q = add_bias(ctx, ggml_mul_mat(ctx, L.wq, cur), L.bq);
+            k = add_bias(ctx, ggml_mul_mat(ctx, L.wk, cur), L.bk);
+            v = add_bias(ctx, ggml_mul_mat(ctx, L.wv, cur), L.bv);
+        }
+        q = ggml_reshape_3d(ctx, q, D, H, n);
+        k = ggml_reshape_3d(ctx, k, D, HKV, n);
+
+        q = ggml_rope_ext(ctx, q, inp_pos, rope_freqs_, static_cast<int>(D), hp_.rope_type,
+                          static_cast<int>(hp_.rope_n_ctx_orig), hp_.rope_freq_base,
+                          hp_.rope_freq_scale, hp_.rope_ext_factor, hp_.rope_attn_factor,
+                          hp_.rope_beta_fast, hp_.rope_beta_slow);
+        k = ggml_rope_ext(ctx, k, inp_pos, rope_freqs_, static_cast<int>(D), hp_.rope_type,
+                          static_cast<int>(hp_.rope_n_ctx_orig), hp_.rope_freq_base,
+                          hp_.rope_freq_scale, hp_.rope_ext_factor, hp_.rope_attn_factor,
+                          hp_.rope_beta_fast, hp_.rope_beta_slow);
+
+        // Append this ubatch to the cache. The copies are expanded into the
+        // graph before the attention reads, which fixes their order.
+        ggml_tensor* k_dst = ggml_view_1d(ctx, kc, n * KV, ggml_row_size(kc->type, KV) * pos);
+        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, k, k_dst));
+        ggml_tensor* v_dst = ggml_view_2d(ctx, vc, n, KV, vc->nb[1], f16 * pos);
+        ggml_build_forward_expand(
+            g.gf, ggml_cpy(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, v, KV, n)), v_dst));
+
+        // Attention over cache positions [0, n_kv).
+        ggml_tensor* kview = ggml_view_3d(ctx, kc, D, HKV, n_kv, ggml_row_size(kc->type, D),
+                                          kc->nb[1], 0);
+        ggml_tensor* vview = ggml_view_3d(ctx, vc, n_kv, D, HKV, vc->nb[1], vc->nb[1] * D, 0);
+
+        ggml_tensor* qp = ggml_permute(ctx, q, 0, 2, 1, 3);      // [D, n, H]
+        ggml_tensor* kp = ggml_permute(ctx, kview, 0, 2, 1, 3);  // [D, n_kv, HKV]
+        ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);             // [n_kv, n, H]
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
+        kq = ggml_soft_max_ext(ctx, kq, mask, hp_.kq_scale, 0.0f);
+        ggml_tensor* kqv = ggml_mul_mat(ctx, vview, kq);           // [D, n, H]
+        ggml_tensor* o = ggml_permute(ctx, kqv, 0, 2, 1, 3);       // [D, H, n]
+        o = ggml_cont_2d(ctx, o, Q, n);
+        o = add_bias(ctx, ggml_mul_mat(ctx, L.wo, o), L.bo);
+        ggml_tensor* x2 = ggml_add(ctx, o, x);
+
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, x2, hp_.rms_eps), L.ffn_norm);
+        ggml_tensor* gt = add_bias(ctx, ggml_mul_mat(ctx, L.gate, cur), L.gate_b);
+        ggml_tensor* up = add_bias(ctx, ggml_mul_mat(ctx, L.up, cur), L.up_b);
+        ggml_tensor* h = ggml_mul(ctx, ggml_silu(ctx, gt), up);
+        ggml_tensor* d = add_bias(ctx, ggml_mul_mat(ctx, L.down, h), L.down_b);
+        x = ggml_add(ctx, d, x2);
+    }
+    ggml_set_name(x, "x_out");
+    ggml_set_output(x);
+    ggml_build_forward_expand(g.gf, x);
+
+    pos_.resize(n);
+    for (uint32_t i = 0; i < n; ++i) pos_[i] = static_cast<int32_t>(pos + i);
+    mask_.assign(size_t(n_kv) * n, 0.0f);
+    const float ninf = -std::numeric_limits<float>::infinity();
+    for (uint32_t i = 0; i < n; ++i) {
+        float* row = mask_.data() + size_t(i) * n_kv;
+        for (int64_t j = int64_t(pos) + i + 1; j < n_kv; ++j) row[j] = ninf;
+    }
+
+    compute_.run(g, [&] {
+        ggml_backend_tensor_set(x_in, in, 0, size_t(E) * n * sizeof(float));
+        ggml_backend_tensor_set(inp_pos, pos_.data(), 0, pos_.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(mask, mask_.data(), 0, mask_.size() * sizeof(float));
+    });
+    ggml_backend_tensor_get(x, out, 0, size_t(E) * n * sizeof(float));
+}
+
+}  // namespace cs

@@ -1,0 +1,312 @@
+name: Release
+
+# Builds signed release archives when a version tag is pushed.
+# Key setup and the manual steps around a release: docs/releasing.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Release toolchain. Bump deliberately, never float.
+  RUST_TOOLCHAIN: "1.97.0"
+  CARGO_CYCLONEDX_VERSION: "0.5.9"
+
+jobs:
+  check-version:
+    name: Check tag matches Cargo.toml
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: v
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-PRE]"
+            exit 1
+          fi
+          version="${TAG#v}"
+          # The workspace version lives in [workspace.package].
+          cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)"
+          if [[ "$cargo_version" != "$version" ]]; then
+            echo "::error::tag $TAG does not match workspace version $cargo_version"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$version]' section"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check-version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      # No build cache in release jobs: a poisoned cache must not reach a
+      # signed artifact.
+
+      - name: Fetch pinned llama.cpp
+        run: engine/scripts/fetch-deps.sh
+
+      - name: Build cs-engine
+        run: |
+          set -euo pipefail
+          # GGML_NATIVE defaults to ON, which would tune the binary to this
+          # runner's CPU and crash with SIGILL elsewhere. Release builds use
+          # a fixed baseline instead: AVX2/FMA/F16C on x86_64 (Haswell, 2013,
+          # and later), plain ARMv8 + Metal on Apple silicon.
+          isa=()
+          if [[ "$TARGET" == x86_64-* ]]; then
+            isa=(-DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON)
+          fi
+          cmake -S engine -B engine/build-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCS_ENGINE_TESTS=OFF \
+            -DGGML_NATIVE=OFF "${isa[@]}"
+          cmake --build engine/build-release --config Release --target cs-engine -j 4
+
+      - name: Build compushare
+        run: cargo build --release --locked -p compushare --target "$TARGET"
+
+      - name: Package
+        id: pkg
+        run: |
+          set -euo pipefail
+          exe=""
+          [[ "$RUNNER_OS" == "Windows" ]] && exe=".exe"
+          engine="engine/build-release/cs-engine$exe"
+          # Multi-config generators (Visual Studio) put it under Release/.
+          [[ -f "$engine" ]] || engine="engine/build-release/Release/cs-engine$exe"
+          [[ -f "$engine" ]] || { echo "::error::cs-engine binary not found"; exit 1; }
+          cli="target/$TARGET/release/compushare$exe"
+          [[ -f "$cli" ]] || { echo "::error::compushare binary not found"; exit 1; }
+
+          name="compushare-v$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp "$cli" "$engine" LICENSE README.md "dist/$name/"
+          cd dist
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a -tzip -mx=9 "$name.zip" "$name" > /dev/null
+            echo "file=$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            # Reproducible-ish: fixed owner, sorted entries.
+            tar --owner=0 --group=0 --numeric-owner -czf "$name.tar.gz" "$name" 2>/dev/null \
+              || tar -czf "$name.tar.gz" "$name"
+            echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+          rm -rf "$name"
+          ls -l
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/${{ steps.pkg.outputs.file }}
+          if-no-files-found: error
+          retention-days: 7
+
+  sbom:
+    name: SBOM
+    needs: check-version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION"
+      - name: Generate Rust SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Writes <crate>.cdx.json next to every workspace member's
+          # Cargo.toml; only the compushare one describes the shipped binary.
+          cargo cyclonedx --format json --spec-version 1.5 --target all \
+            --manifest-path crates/compushare/Cargo.toml
+          mkdir -p dist
+          mv crates/compushare/compushare.cdx.json "dist/compushare-v$VERSION.cdx.json"
+      - name: Generate engine SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          # cs-engine statically links one third-party project: the pinned
+          # llama.cpp (with ggml). Record it from the single source of truth.
+          pin=engine/cmake/deps.cmake
+          tag="$(sed -n 's/^set(CS_LLAMA_CPP_TAG "\(.*\)")$/\1/p' "$pin")"
+          sha="$(sed -n 's/^set(CS_LLAMA_CPP_SHA "\(.*\)")$/\1/p' "$pin")"
+          url="$(sed -n 's/^set(CS_LLAMA_CPP_URL "\(.*\)")$/\1/p' "$pin")"
+          [[ -n "$tag" && -n "$sha" && -n "$url" ]]
+          jq -n --arg v "$VERSION" --arg tag "$tag" --arg sha "$sha" --arg url "$url" '{
+            bomFormat: "CycloneDX", specVersion: "1.5", version: 1,
+            metadata: { component: { type: "application", name: "cs-engine", version: $v } },
+            components: [{
+              type: "library", name: "llama.cpp", version: $tag,
+              licenses: [{ license: { id: "MIT" } }],
+              externalReferences: [{ type: "vcs", url: $url, comment: ("commit " + $sha) }],
+              hashes: [{ alg: "SHA-1", content: $sha }]
+            }]
+          }' > "dist/cs-engine-v$VERSION.cdx.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dist-sbom
+          path: dist/*.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Sign and publish
+    needs: [check-version, build, sbom]
+    runs-on: ubuntu-24.04
+    # Gate the signing key behind a protected environment. Configure
+    # required reviewers on it (docs/releasing.md).
+    environment: release
+    permissions:
+      contents: write # create the release and upload assets
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      TAG: ${{ github.ref_name }}
+      PRERELEASE: ${{ needs.check-version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          minisign -v
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- *.tar.gz *.zip *.cdx.json > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign
+        working-directory: dist
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MINISIGN_SECRET_KEY:-}" ]]; then
+            echo "::error::secret MINISIGN_SECRET_KEY is not set (docs/releasing.md)"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/minisign.key"
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          trap 'shred -u "$key" 2>/dev/null || rm -f "$key"' EXIT
+          # The trusted comment is signed too. install.sh checks it names
+          # this version and file, so an old or swapped file is refused.
+          for f in *.tar.gz *.zip *.cdx.json SHA256SUMS; do
+            minisign -S -s "$key" -m "$f" -t "compushare v$VERSION $f" < /dev/null
+          done
+          ls -l
+
+      - name: Verify signatures with the published key
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          # The public key committed in the installer must verify what we
+          # just signed; otherwise users could not install this release.
+          pub="$(sed -n 's/^MINISIGN_PUBKEY="\(.*\)"$/\1/p' ../scripts/install.sh)"
+          if [[ -z "$pub" || "$pub" == *PLACEHOLDER* ]]; then
+            echo "::error::scripts/install.sh still has the placeholder public key (docs/releasing.md)"
+            exit 1
+          fi
+          for f in *.tar.gz *.zip *.cdx.json SHA256SUMS; do
+            minisign -V -P "$pub" -m "$f" -q
+          done
+
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          # The CHANGELOG section for this version, without its heading.
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat >> "$RUNNER_TEMP/notes.md" <<'EOF'
+
+          ## Verify before you run
+
+          Every file has a minisign signature (`.minisig`). The public key is in
+          `scripts/install.sh` and `docs/releasing.md`. See the README for the
+          verified install steps.
+          EOF
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag --title "CompuShare $TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          [[ "$PRERELEASE" == "true" ]] && flags+=(--prerelease)
+          gh release create "$TAG" "${flags[@]}" dist/*

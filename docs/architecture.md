@@ -1,0 +1,193 @@
+# Architecture
+
+CompuShare splits one language model across several machines by layer. Each
+provider runs a contiguous range of transformer blocks. The consumer, the
+machine where you type, keeps the tokenizer, the token embedding and the
+output head, and drives each token through the chain of providers.
+
+This page covers the components, how one token moves, which processes run
+where, and who trusts whom. The wire formats are in [protocol.md](protocol.md)
+and the engine pipe protocol is in [engine-ipc.md](engine-ipc.md). For what
+providers can see, read [privacy.md](privacy.md).
+
+## Components
+
+| Component | Language | Job |
+| --- | --- | --- |
+| `compushare` | Rust | The one binary users run: CLI, node, local API. Built from `crates/compushare`. |
+| `cs-node` | Rust | Provider service, route planning, layer placement, first-hand peer stats, model data serving. |
+| `cs-net` | Rust | rust-libp2p swarm: QUIC (TCP fallback), Noise, Yamux, Kademlia, relay client, DCUtR, AutoNAT, the membership handshake, rate limits. |
+| `cs-proto` | Rust | Canonical wire encoding, frame limits, signed provider records. |
+| `cs-identity` | Rust | Ed25519 keys, swarm authority, membership certificates, revocation lists, invite tokens, pnet pre-shared keys. |
+| `cs-models` | Rust | GGUF reader, signed manifests with a BLAKE3 hash per tensor, publisher keyring, verified resumable downloads, content-addressed store, slice assembly. |
+| `cs-engine-host` | Rust | Spawns `cs-engine`, speaks the pipe protocol, applies timeouts, restarts a failed engine. |
+| `cs-engine` | C++ | Tensor math on a pinned llama.cpp/ggml. Head mode (tokenize, embed, logits) or blocks mode (a layer range with per-session KV caches). Opens no sockets; sandboxed after load. |
+
+Python is used only for tooling and test oracles (`tools/`), never at runtime.
+
+## Where each part of the model lives
+
+```
+           consumer                      provider A          provider B
+ ┌──────────────────────────┐        ┌───────────────┐   ┌───────────────┐
+ │ tokenizer                │        │ blk.0 .. blk.15│   │blk.16 .. blk.31│
+ │ token_embd (embedding)   │        │ KV cache per   │   │ KV cache per   │
+ │ output_norm, output head │        │ session        │   │ session        │
+ │ sampling                 │        └───────────────┘   └───────────────┘
+ └──────────────────────────┘
+```
+
+Each provider downloads only the tensors for its range (`blk.{i}.*` plus
+`rope_freqs.*` when the model has it). The consumer downloads only the head
+set (`token_embd.*`, `output_norm.*`, `output.*`, `rope_freqs.*`). Nobody
+needs the whole file.
+
+Supported architectures are those `cs-engine` implements: `llama` (Llama 2
+and 3, Mistral, TinyLlama and others with the llama layout) and `qwen2`.
+Mixture-of-experts models are refused.
+
+## One token, end to end
+
+Take a model with 32 layers split between provider A (layers 0 to 15) and
+provider B (layers 16 to 31). The consumer has already opened a session on
+each (`/compushare/2/session`), and each provider has an empty KV cache for
+it.
+
+1. **Tokenize.** The consumer's head engine turns your text into token ids.
+   Token ids never leave the consumer.
+2. **Embed.** The head engine looks up the embedding for the new token and
+   returns a hidden state: one row of `n_embd` numbers (4096 for an 8B
+   Llama).
+3. **Provider A.** The consumer sends a `ForwardRequest` to A: its session
+   id, a step counter, the position, and the hidden state. A's node checks
+   that the session belongs to this peer, that the step is the next one, and
+   that the tensor's type, width and position fit the session. It then hands
+   the tensor to its `cs-engine`, which runs layers 0 to 15, appends to the
+   KV cache and returns the new hidden state.
+4. **Provider B.** The consumer checks that A's answer echoes the step and
+   has the same shape, then sends it to B the same way. Providers do not talk
+   to each other: every hop is a round trip between the consumer and one
+   provider.
+5. **Logits and sampling.** B's output goes into the consumer's head engine,
+   which applies the final norm and output projection. The consumer samples
+   the next token locally (temperature, top-k, top-p, min-p, repetition
+   penalty), turns it into text and streams it to you.
+
+The prompt itself goes through the same steps once, as a tensor with one row
+per prompt token (prefill). Tensors on the wire are capped at 64 MiB per
+request. Over the internet, speed is bounded by the round trips through the
+chain; a swarm on one local network is much faster.
+
+If a provider fails, the consumer can open a session on another provider for
+the same range and replay the tokens so far. A `pos` smaller than the
+session length truncates the KV cache, which also serves regeneration.
+
+## Process model
+
+```
+ compushare (one process, tokio)
+ ├── network task (cs-net): libp2p swarm, auth gate, rate limits
+ ├── node logic (cs-node): provider service or consumer pipeline, routing, stats
+ ├── local API (consumer, 127.0.0.1 only)            [planned: compushare serve]
+ └── child: cs-engine --sandbox                      one per loaded slice
+        stdin  <- requests (CSE1 frames)
+        stdout -> responses
+        stderr -> log lines, forwarded to the node's log
+```
+
+- The node starts `cs-engine` with a cleared environment (only an allowlist
+  is passed through), pipes for stdin and stdout, and `kill_on_drop`.
+- The engine reads the slice GGUF into memory with plain reads (no mmap),
+  closes the file, then locks itself down before it answers `LOAD_OK`. From
+  then on it only reads its stdin and writes its stdout and stderr.
+- A timeout, a broken pipe or a malformed reply kills the engine. The host
+  starts a fresh one and repeats the load. Sessions on the dead engine are
+  gone; consumers fail over or replay.
+- A consumer runs one head engine. A provider runs one blocks engine for the
+  range it serves.
+
+## Model distribution
+
+A model is pinned by a signed manifest ([protocol.md §9](protocol.md)). The
+manifest lists every tensor with its offset, size and BLAKE3 hash, plus a
+hash of the GGUF header. Nodes accept a manifest only if its publisher key is
+in their keyring.
+
+The downloader fetches the header and the tensors a node needs, either with
+HTTP range requests from the manifest's `source_url` or from peers over
+`/compushare/2/chunk`. Sizes come only from the signed manifest. Each blob is
+written to a temporary file, hashed, compared, fsynced and renamed into the
+store, so the store only holds verified content. A slice GGUF is then
+assembled from verified blobs and given to the engine.
+
+No program code is downloaded at runtime. `cs-engine` and llama.cpp are built
+from a pinned commit at build time.
+
+## Trust model
+
+**Swarm authority.** A private swarm is defined by an authority key pair.
+The swarm id is derived from the authority's public key. The authority signs
+membership certificates (subject key, role, validity window, serial) and
+revocation lists. Roles: admin and provider may serve layers; every role may
+consume. Certificates are valid for at most five years.
+
+**Joining.** An invite token (`csinv1.…`) carries the authority's public key,
+the swarm name, the invitee's signed certificate, optionally the swarm's pnet
+pre-shared key, and bootstrap addresses. The invitee checks that the
+certificate names its own node key. A token with a pre-shared key is a
+secret.
+
+**Connecting.** Every connection is encrypted and authenticated with Noise,
+which binds the connection to the peer's Ed25519 node key. In a private swarm
+both sides then run `/compushare/2/auth`: each presents its certificate and
+newest revocation list, and checks that the other's certificate is signed by
+the authority, is in its validity window, is not revoked, and names the key
+behind the Noise-authenticated peer id. Until that succeeds the peer gets
+`UNAUTHORIZED` on every other protocol and is not added to the routing table.
+A peer that fails is disconnected and blocked for ten minutes. With a
+pre-shared key, connections are also wrapped in libp2p pnet, so non-members
+cannot even complete a handshake; pnet works only over TCP, so QUIC is off in
+that mode.
+
+**Revocation.** Revocation lists are signed by the authority, so any peer may
+pass one on. A node accepts a list only if it verifies and is newer than the
+one it holds, then drops connected peers that it now revokes.
+
+**Provider records.** Providers sign short-lived records (at most one hour)
+describing the model, layer range, backend, throughput and free sessions.
+Kademlia stores only which peers provide what; the signed record is fetched
+from the provider itself and accepted only if that provider signed it.
+Records are claims, not reputation.
+
+**Local stats only.** Each consumer keeps its own measurements of each peer
+(latency, successes, failures, audits) in a local file with mode `0600`.
+Nothing about other peers is gossiped or accepted from others. Route
+planning uses these measurements, penalizes chains that reuse the same
+network prefix (IPv4 /24, IPv6 /48), and never uses a peer marked
+distrusted.
+
+**Audits.** A consumer can run the same step on two providers that serve the
+same range and compare the outputs. A provider whose output disagrees loses
+standing in the local stats and can be marked distrusted, after which the
+route planner skips it. This is detection after the fact, not a proof that
+any single answer is correct.
+
+**Public network.** `cs-net` also has a public mode with no membership:
+anyone may connect and serve. In that mode a provider can read your prompts
+and can return wrong results; the design keeps it opt-in, shows a warning
+first, and turns audits on. Private swarms are the default.
+
+## What lives in which crate
+
+```
+crates/
+  compushare/      CLI binary (in progress)
+  cs-node/         provider, routing, placement, stats, chunks (consumer pipeline in progress)
+  cs-net/          libp2p swarm and CompuShare protocols
+  cs-proto/        wire formats (fuzzed)
+  cs-identity/     keys, certificates, invites, PSKs (fuzzed)
+  cs-models/       GGUF, manifests, downloads, store (fuzzed)
+  cs-engine-host/  engine process client (fuzzed codec) and a mock engine for tests
+engine/            cs-engine (C++20, pinned llama.cpp)
+tools/             Python tooling and test oracles
+```

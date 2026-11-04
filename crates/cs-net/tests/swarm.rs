@@ -1,0 +1,290 @@
+//! Several nodes in one process on loopback: membership gating, revocation,
+//! record discovery and request round trips.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cs_identity::{Keypair, PreSharedKey, RevocationList, Role, SwarmAuthority};
+use cs_net::{
+    InboundHandler, Multiaddr, NetConfig, NetEvent, NetHandle, Network, NoHandler, PeerInfo,
+    PrivateSwarm, SwarmMode,
+};
+use cs_proto::announce::{ProviderRecord, SignedProviderRecord};
+use cs_proto::session::{SessionRequest, SessionResponse};
+use cs_proto::{Backend, LayerRange, ManifestId, SessionId};
+
+fn now() -> u64 {
+    cs_net::unix_now()
+}
+
+struct Echo;
+
+#[async_trait]
+impl InboundHandler for Echo {
+    async fn session(&self, _peer: PeerInfo, req: SessionRequest) -> SessionResponse {
+        match req {
+            SessionRequest::Close { session_id } => SessionResponse::Closed { session_id },
+            SessionRequest::Open { n_ctx, .. } => SessionResponse::Opened {
+                session_id: SessionId([7; 16]),
+                n_ctx,
+                idle_timeout_ms: 1000,
+            },
+        }
+    }
+}
+
+fn private(
+    auth: &SwarmAuthority,
+    k: &Keypair,
+    role: Role,
+    serial: u64,
+    psk: Option<PreSharedKey>,
+) -> SwarmMode {
+    let cert = auth
+        .issue(k.public_key(), role, now() - 3600, now() + 86_400, serial)
+        .unwrap();
+    SwarmMode::Private(Box::new(PrivateSwarm {
+        anchor: auth.anchor(),
+        cert,
+        psk,
+        revocations: None,
+    }))
+}
+
+async fn start(
+    k: &Keypair,
+    mode: SwarmMode,
+    boot: Vec<Multiaddr>,
+    h: Arc<dyn InboundHandler>,
+) -> (NetHandle, Multiaddr) {
+    let mut cfg = NetConfig::localhost(mode);
+    cfg.bootstrap = boot;
+    cfg.timeouts.auth = Duration::from_secs(3);
+    let n = Network::start(k, cfg, h).await.unwrap();
+    let a = n.wait_listen_addrs(Duration::from_secs(5)).await.unwrap()[0].clone();
+    let full = a.with(libp2p::multiaddr::Protocol::P2p(n.local_peer_id()));
+    (n, full)
+}
+
+fn record(k: &Keypair, swarm: cs_proto::SwarmId) -> SignedProviderRecord {
+    let now = cs_net::unix_now();
+    SignedProviderRecord::sign(
+        ProviderRecord {
+            swarm_id: swarm,
+            peer: k.public_key().to_peer_key(),
+            manifest_id: ManifestId([3; 32]),
+            layers: LayerRange::new(0, 8).unwrap(),
+            backend: Backend::Cpu,
+            throughput_tps: 5.0,
+            free_sessions: 2,
+            max_sessions: 2,
+            n_ctx_max: 512,
+            issued_at: now,
+            expires_at: now + 600,
+            seq: 1,
+        },
+        k.signing_key(),
+    )
+    .unwrap()
+}
+
+fn open_req() -> SessionRequest {
+    SessionRequest::Open {
+        manifest_id: ManifestId([3; 32]),
+        layers: LayerRange::new(0, 8).unwrap(),
+        n_ctx: 64,
+        dtype: cs_proto::DType::F32,
+    }
+}
+
+async fn private_swarm(psk: Option<PreSharedKey>) {
+    let auth = SwarmAuthority::new(Keypair::from_seed(&[1; 32]));
+    let (ka, kb, kc) = (
+        Keypair::from_seed(&[2; 32]),
+        Keypair::from_seed(&[3; 32]),
+        Keypair::from_seed(&[4; 32]),
+    );
+    let (a, a_addr) = start(
+        &ka,
+        private(&auth, &ka, Role::Provider, 1, psk.clone()),
+        vec![],
+        Arc::new(Echo),
+    )
+    .await;
+    let (b, _) = start(
+        &kb,
+        private(&auth, &kb, Role::Consumer, 2, psk.clone()),
+        vec![a_addr.clone()],
+        Arc::new(NoHandler),
+    )
+    .await;
+    b.ready(a.local_peer_id()).await.unwrap();
+    // Session round trip.
+    let r = b.session(a.local_peer_id(), open_req()).await.unwrap();
+    assert!(matches!(r, SessionResponse::Opened { n_ctx: 64, .. }));
+    // Record discovery: provider publishes, consumer finds via DHT + query.
+    a.set_local_records(vec![record(&ka, a.swarm_id())])
+        .await
+        .unwrap();
+    let found = b.find_records(ManifestId([3; 32])).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].peer_id, a.local_peer_id());
+    assert!(found[0].ip_prefix.as_deref() == Some("127.0.0.0/24"));
+    // A consumer's records are ignored (role cannot provide).
+    b.set_local_records(vec![record(&kb, b.swarm_id())])
+        .await
+        .unwrap();
+    // Non-member from another swarm is refused by both.
+    let other = SwarmAuthority::new(Keypair::from_seed(&[9; 32]));
+    let mode_c = private(&other, &kc, Role::Admin, 1, psk.clone());
+    let (c, _) = start(&kc, mode_c, vec![], Arc::new(NoHandler)).await;
+    c.add_address(a.local_peer_id(), a_addr.clone())
+        .await
+        .unwrap();
+    assert!(c.ready(a.local_peer_id()).await.is_err());
+    assert!(c.session(a.local_peer_id(), open_req()).await.is_err());
+    let peers = a.ready_peers().await.unwrap();
+    assert!(peers.iter().all(|(p, _)| *p != c.local_peer_id()));
+    assert!(
+        a.records(None).await.unwrap().is_empty(),
+        "consumer records must be ignored"
+    );
+    for n in [a, b, c] {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_swarm_gates_members() {
+    private_swarm(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_swarm_with_pnet() {
+    private_swarm(Some(PreSharedKey::from_bytes([5; 32]))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cert_for_other_key_is_rejected() {
+    // A node presents a valid certificate issued to someone else.
+    let auth = SwarmAuthority::new(Keypair::from_seed(&[1; 32]));
+    let (ka, kb, thief) = (
+        Keypair::from_seed(&[2; 32]),
+        Keypair::from_seed(&[3; 32]),
+        Keypair::from_seed(&[6; 32]),
+    );
+    let (a, a_addr) = start(
+        &ka,
+        private(&auth, &ka, Role::Provider, 1, None),
+        vec![],
+        Arc::new(Echo),
+    )
+    .await;
+    let stolen = auth
+        .issue(
+            kb.public_key(),
+            Role::Provider,
+            now() - 3600,
+            now() + 86_400,
+            2,
+        )
+        .unwrap();
+    let mode = SwarmMode::Private(Box::new(PrivateSwarm {
+        anchor: auth.anchor(),
+        cert: stolen,
+        psk: None,
+        revocations: None,
+    }));
+    let mut ev = a.subscribe();
+    let (t, _) = start(&thief, mode, vec![a_addr], Arc::new(NoHandler)).await;
+    assert!(t.ready(a.local_peer_id()).await.is_err());
+    let rejected = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(NetEvent::PeerRejected { peer, .. }) = ev.recv().await {
+                return peer;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rejected, t.local_peer_id());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revocation_spreads_and_disconnects() {
+    let auth = SwarmAuthority::new(Keypair::from_seed(&[1; 32]));
+    let (ka, kb, kc) = (
+        Keypair::from_seed(&[2; 32]),
+        Keypair::from_seed(&[3; 32]),
+        Keypair::from_seed(&[4; 32]),
+    );
+    let (a, a_addr) = start(
+        &ka,
+        private(&auth, &ka, Role::Provider, 1, None),
+        vec![],
+        Arc::new(Echo),
+    )
+    .await;
+    let (b, _) = start(
+        &kb,
+        private(&auth, &kb, Role::Consumer, 2, None),
+        vec![a_addr.clone()],
+        Arc::new(NoHandler),
+    )
+    .await;
+    b.ready(a.local_peer_id()).await.unwrap();
+    // The admin revokes serial 2 and a third member brings the list along.
+    let rl = RevocationList::new(auth.swarm_id(), 1, cs_net::unix_now(), vec![2], vec![]).unwrap();
+    let srl = auth.sign_revocations(rl).unwrap();
+    let cert_c = auth
+        .issue(
+            kc.public_key(),
+            Role::Admin,
+            now() - 3600,
+            now() + 86_400,
+            3,
+        )
+        .unwrap();
+    let mode_c = SwarmMode::Private(Box::new(PrivateSwarm {
+        anchor: auth.anchor(),
+        cert: cert_c,
+        psk: None,
+        revocations: Some(srl),
+    }));
+    let mut ev = a.subscribe();
+    let (c, _) = start(&kc, mode_c, vec![a_addr], Arc::new(NoHandler)).await;
+    c.ready(a.local_peer_id()).await.unwrap();
+    let updated = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(NetEvent::RevocationsUpdated(_)) = ev.recv().await {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(updated);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let peers = a.ready_peers().await.unwrap();
+    assert!(
+        peers.iter().all(|(p, _)| *p != b.local_peer_id()),
+        "revoked member still ready"
+    );
+    assert!(b.session(a.local_peer_id(), open_req()).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_mode_needs_no_cert() {
+    let (ka, kb) = (Keypair::from_seed(&[2; 32]), Keypair::from_seed(&[3; 32]));
+    let (a, a_addr) = start(&ka, SwarmMode::Public, vec![], Arc::new(Echo)).await;
+    let (b, _) = start(&kb, SwarmMode::Public, vec![a_addr], Arc::new(NoHandler)).await;
+    let r = b.session(a.local_peer_id(), open_req()).await.unwrap();
+    assert!(matches!(r, SessionResponse::Opened { .. }));
+    a.set_local_records(vec![record(&ka, a.swarm_id())])
+        .await
+        .unwrap();
+    assert_eq!(b.find_records(ManifestId([3; 32])).await.len(), 1);
+}
