@@ -63,7 +63,7 @@ ctest --test-dir engine/build --output-on-failure
 | `test_engine` | request order, LOAD errors, split equals whole, slices equal the full file, incremental equals full recompute, truncation, sessions and KV budget, bad input, f16 tensors, long prompts |
 | `test_oracle` | head + 2 block stages reproduce llama.cpp's own `llama_decode` logits (prompt and token-by-token) for every test model, both on the CPU with per-weight-type tolerances; plus the engine's default device (a GPU where present) against the CPU reference with looser bounds |
 | `test_sandbox` | (Linux) inference works after lockdown; files, sockets, processes, signals and executable memory are refused |
-| `test_sandbox_macos` | (macOS) the same with the strict Seatbelt profile: sockets, file opens and creation, `fork` and a second `LOAD` are refused |
+| `test_sandbox_macos` | (macOS) the same with the strict Seatbelt profile: connect, bind and send, file opens and creation, `fork` and a second `LOAD` are refused |
 | `test_sandbox_windows` | (Windows) inference works after lockdown; Low integrity, no child processes, no executable memory, no writes to `%TEMP%` |
 | `pytest_e2e` | the real binary over pipes: blocks and logits against the NumPy reference (`tools/reference.py`), greedy decode, tokenizer, f16, errors, BAD_FRAME exit codes, `--sandbox` |
 

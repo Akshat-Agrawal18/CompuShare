@@ -79,10 +79,13 @@ Which profile depends on the backend the engine ended up on after `LOAD`:
   (allow sysctl-read)
   (allow file-read-data file-read-metadata
     (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom"))
-  (deny network*) (deny process-fork) (deny process-exec*) (deny file-write*)
+  (deny network*) (deny system-socket)
+  (deny process-fork) (deny process-exec*) (deny file-write*)
   ```
 
-  No sockets, no file opens except reading those three device nodes, no
+  No network use: `socket()` itself can still succeed (Seatbelt does not
+  gate it; it does for `AF_INET` on macOS 14), but `connect`, `bind`,
+  `listen` and sends are refused. No file opens except reading those three device nodes, no
   file creation or writes, no new processes, no Mach service lookups, no
   IOKit, no POSIX IPC, and signals only to itself. The engine keeps
   working on the pipes to the host, which were opened before lockdown and
@@ -175,7 +178,8 @@ What Windows does **not** enforce:
 - `test_sandbox_macos` (macOS, ctest; runs in CI only) loads with the CPU
   backend, applies the strict profile to the whole test process, then checks
   that `FORWARD` still works (including on an engine whose thread pool starts
-  after lockdown), that `socket` (`AF_INET`, `AF_UNIX`), opening the model,
+  after lockdown), that TCP `connect` to a listener opened before lockdown,
+  TCP `bind`, UDP `sendto` and `AF_UNIX` `connect` fail, that opening the model,
   `/etc/hosts` and `/etc/passwd`, creating a file in `/tmp`, opening
   `/dev/null` for writing, `fork` and a second `LOAD` all fail, and that
   `/dev/urandom` can still be read.

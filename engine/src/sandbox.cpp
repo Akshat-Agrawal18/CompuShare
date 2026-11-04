@@ -390,8 +390,12 @@ constexpr const char* kProfileStrict =
     "  (literal \"/dev/null\")"
     "  (literal \"/dev/random\")"
     "  (literal \"/dev/urandom\"))"
-    // Explicit, although (deny default) already covers them.
+    // Explicit, although (deny default) already covers them. network*
+    // gates connect, bind, listen and send; Seatbelt does not gate
+    // socket(2) for AF_INET / AF_UNIX, so a socket can still be created but
+    // never used. system-socket covers the AF_SYSTEM / AF_ROUTE kinds.
     "(deny network*)"
+    "(deny system-socket)"
     "(deny process-fork)"
     "(deny process-exec*)"
     "(deny file-write*)";

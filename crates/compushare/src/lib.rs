@@ -210,8 +210,8 @@ pub enum SwarmCmd {
         /// The member's node key (base64) or peer id.
         #[arg(long)]
         key: String,
-        /// admin, provider, consumer or member.
-        #[arg(long, default_value = "member")]
+        /// admin, provider or consumer.
+        #[arg(long, default_value = "consumer")]
         role: String,
         /// Validity in days.
         #[arg(long, default_value_t = 90)]

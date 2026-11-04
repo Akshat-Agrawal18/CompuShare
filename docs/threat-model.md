@@ -143,7 +143,7 @@ exits with status 3. Source: `engine/src/sandbox.cpp`.
 | Control | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | Mechanism | seccomp-BPF allowlist, Landlock, `no_new_privs`, rlimits | `sandbox_init` (Seatbelt) SBPL profile, rlimits | Job objects (host and engine), process mitigation policies, privileges removed, Low integrity token |
-| Network | Denied: `socket`, `connect` and friends fail with `EPERM`; Landlock ABI 4+ also denies TCP bind and connect | Denied (`deny network*`; with the CPU backend `deny default` also denies creating sockets) | **Not restricted** |
+| Network | Denied: `socket`, `connect` and friends fail with `EPERM`; Landlock ABI 4+ also denies TCP bind and connect | Denied: `connect`, `bind`, `listen` and sends fail (`deny network*`). `socket()` itself still succeeds; Seatbelt does not gate it | **Not restricted** |
 | Read files | Denied: every `open*` fails; Landlock (ABI 1+) with no rules denies all filesystem access | CPU backend: denied except `/dev/null`, `/dev/random`, `/dev/urandom`. Metal: **allowed** | **Allowed** for everything the user can read (Low integrity blocks writes up, not reads) |
 | Write or create files | Denied | Denied (`deny file-write*`) | Denied for the user's files, registry keys and other Medium objects (no-write-up). Low-integrity locations (`AppData\LocalLow`) stay writable |
 | Start programs | Denied: `execve` blocked; `clone` allowed only for threads | Denied (`deny process-exec*`, `deny process-fork`) | Denied: active process limit of 1 in both jobs; child-process mitigation where Windows accepts it at run time |
