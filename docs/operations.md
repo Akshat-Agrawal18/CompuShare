@@ -1,0 +1,219 @@
+# Running a provider
+
+A provider serves a contiguous range of a model's layers to the members of
+its swarm. This page covers what a provider needs, how it connects, where
+to look when something goes wrong, and how to upgrade or remove it.
+
+> **CLI status.** The `compushare` command line is still being written for
+> v0.2.0. Commands on this page follow the planned interface and are marked
+> *(unconfirmed)*. Check `compushare --help` on your build before you rely
+> on them. Everything else here describes code that exists in the
+> repository.
+
+## Before you start
+
+- You need a membership certificate with the **provider** or **admin**
+  role. Consumers cannot serve layers. Ask your swarm admin for an invite.
+- Anyone whose requests your machine runs can be read by you, and you can
+  read theirs. Members trust providers with their prompts; see
+  [privacy.md](privacy.md).
+- Run providers on Linux when you can. The engine sandbox is strongest
+  there; on Windows it does not block network or file access (see
+  [threat-model.md](threat-model.md#engine-sandbox-by-operating-system)).
+
+## Resources
+
+**CPU.** Release builds for x86_64 need AVX2, FMA and F16C (Intel Haswell,
+AMD Excavator or newer). Apple silicon builds need any M-series chip.
+
+**Operating system.** The Linux release is built on Ubuntu 24.04 and needs
+glibc 2.39 or newer. Older distributions should build from source.
+
+**Memory for weights.** A provider holds only its layers. Roughly, its share
+is the model file size times the fraction of layers it serves. A Llama 3 8B
+model quantized to Q4_K_M is about 4.9 GB, so a provider serving 16 of its
+32 layers needs about 2.5 GB for weights. Weights are read into memory, not
+memory-mapped, so this is resident memory.
+
+**Memory for sessions.** Each open session reserves its KV cache when it
+opens:
+
+```
+KV bytes per session = layers served × 2 × n_embd_kv × n_ctx × 2
+```
+
+`n_embd_kv` is the key/value width (head size times KV heads). For Llama 3
+8B it is 1024. Sixteen layers at a 4096-token context therefore take
+16 × 2 × 1024 × 4096 × 2 bytes, about 256 MiB per session. The engine
+refuses sessions that would exceed its KV budget, and the provider also
+caps sessions in total and per peer.
+
+**Disk.** The model store keeps the verified tensors you downloaded plus an
+assembled slice file for the engine, so plan for about twice your share of
+the model.
+
+**Bandwidth.** Each generated token sends one hidden state in and one out
+per session: `n_embd` values, 4 bytes each as f32 (16 KiB for an 8B Llama)
+or 2 bytes as f16. A prompt sends one row per prompt token. Latency matters
+more than throughput: every token makes a round trip from the consumer to
+each provider in the chain.
+
+**GPU.** `cs-engine` uses a ggml GPU backend when it was built with one and
+finds a device, and falls back to the CPU. Release archives ship the CPU
+build on Linux and Windows and Metal on macOS. For CUDA, Vulkan or ROCm,
+build `cs-engine` from source with the matching ggml option (for example
+`-DGGML_CUDA=ON`). GPU paths are compiled in CI but not yet tested.
+
+## Ports and transports
+
+By default a node listens on all interfaces, IPv4 and IPv6, on random ports:
+
+| Transport | Default listen address |
+| --- | --- |
+| QUIC (UDP) | `/ip4/0.0.0.0/udp/0/quic-v1`, `/ip6/::/udp/0/quic-v1` |
+| TCP | `/ip4/0.0.0.0/tcp/0`, `/ip6/::/tcp/0` |
+
+A provider that others must reach directly should listen on a fixed port
+and allow it through its firewall, for both UDP (QUIC) and TCP. How to set
+the listen address in the CLI is *(unconfirmed)*.
+
+If your swarm uses a pre-shared key (pnet), QUIC is turned off, because pnet
+only wraps stream transports. Only the TCP port matters then.
+
+All CompuShare protocols run inside these connections:
+
+| Protocol | Purpose |
+| --- | --- |
+| `/compushare/2/auth` | Membership handshake (private swarms) |
+| `/compushare/2/announce` | Signed provider records |
+| `/compushare/2/session` | Open and close sessions |
+| `/compushare/2/forward` | Hidden states in and out |
+| `/compushare/2/chunk` | Model data between peers |
+
+libp2p's identify, ping, Kademlia, AutoNAT, relay and DCUtR protocols run
+alongside them. Peers that fail the membership handshake are disconnected
+and blocked for 10 minutes.
+
+## NAT and relays
+
+Most home connections are behind NAT. CompuShare uses three libp2p
+mechanisms, all built in:
+
+1. **AutoNAT** asks other peers whether your addresses are reachable. In the
+   public network a node switches its Kademlia DHT to server mode only once a
+   public address is confirmed. Private swarms use server mode from the
+   start, because members are trusted and often on one LAN.
+2. **Relays.** A node behind NAT can reserve a circuit on a relay peer and
+   be reached through it. Any node can act as a relay for others if it is
+   configured to. Relayed traffic is still end-to-end Noise encrypted; the
+   relay sees only who connects to whom and how much.
+3. **DCUtR hole punching** upgrades a relayed connection to a direct one
+   when both sides' NATs allow it.
+
+For a reliable private swarm, give it at least one member with a public
+address (or a forwarded port) that the others use as bootstrap peer and,
+if needed, relay. Bootstrap addresses come with each invite. How to
+configure relays and relay serving in the CLI is *(unconfirmed)*.
+
+Relayed hops add latency to every token. A provider that is only reachable
+through a relay will be slower, and consumers' route planning will notice.
+
+## Running
+
+*(unconfirmed)* The planned command is:
+
+```sh
+compushare provide <model>
+```
+
+A provider picks the layer range that the swarm covers least, among ranges
+that join cleanly onto ranges others already serve, downloads and verifies
+those tensors, starts `cs-engine --sandbox`, and announces signed records.
+Records are valid for 10 minutes by default and never more than an hour,
+so a provider that stops disappears from routes soon after. Re-announcing
+while it runs is the CLI's job *(unconfirmed)*.
+
+Run it under a service manager so it restarts after a crash or reboot, as
+your normal user, not root. A minimal systemd user unit:
+
+```ini
+# ~/.config/systemd/user/compushare-provider.service
+[Unit]
+Description=CompuShare provider
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/compushare provide <model>
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now compushare-provider
+loginctl enable-linger "$USER"   # keep it running when you log out
+```
+
+## Logs and health
+
+- The node logs with `tracing`. The `RUST_LOG` environment variable is the
+  usual way to set the level (for example `RUST_LOG=info,cs_net=debug`);
+  the exact variable and defaults depend on the CLI *(unconfirmed)*.
+- `cs-engine` writes only log lines to its stderr, which the node forwards
+  into its own log. On start after loading, a sandboxed engine logs
+  `sandbox active:` followed by what was applied, for example
+  `no_new_privs=on seccomp=on landlock_abi=6 rlimits=on`. If you see
+  `Landlock unavailable`, your kernel lacks Landlock (Linux 5.13+) and the
+  engine runs with seccomp only.
+- Under systemd: `journalctl --user -u compushare-provider -f`.
+- `compushare status` *(unconfirmed)* is planned to show peers, sessions and
+  served ranges.
+
+Things worth watching:
+
+| Symptom | Likely cause |
+| --- | --- |
+| `peer refused` with a reason | A peer failed the membership check: expired or revoked certificate, wrong swarm, clock far off. |
+| `cannot listen` | The port is taken or the address is not on this machine. |
+| `bootstrap address lacks /p2p/<peer id>` | A bootstrap multiaddr without the peer id suffix; it is ignored. |
+| Engine exits with status 3 | Sandbox lockdown failed. The provider will not serve unsandboxed. |
+| Engine exits with status 2 | It received a malformed frame; the node restarts it. Report this as a bug. |
+| Sessions refused with `BUDGET` | KV budget, total context or session caps are reached. |
+
+Keep the system clock in sync (NTP). Certificates allow 5 minutes of skew
+and provider records 2 minutes.
+
+## Upgrading
+
+1. Read the release notes in `CHANGELOG.md` for protocol or file format
+   changes. The protocols are versioned (`/compushare/2/...`); a change to
+   that number means old and new nodes cannot talk.
+2. Stop the provider (`systemctl --user stop compushare-provider`). Open
+   sessions end and consumers fail over to other providers.
+3. Install the new version with the verified installer (see the README),
+   for example `./install.sh --version v0.2.1`. It replaces `compushare`
+   and `cs-engine` together; always keep the two from the same release.
+4. Start the provider again.
+
+Keys, certificates, the keyring and the model store are kept across
+upgrades.
+
+## Uninstalling
+
+1. Stop and disable the service:
+   `systemctl --user disable --now compushare-provider`, then remove the
+   unit file.
+2. Remove the binaries: `rm ~/.local/bin/compushare ~/.local/bin/cs-engine`
+   (on Windows, delete `%LOCALAPPDATA%\Programs\CompuShare` and remove it
+   from your PATH).
+3. Remove the data directory if you no longer need it. It holds your node
+   key, membership certificate, keyring, local peer stats and the model
+   store. Its location is chosen by the CLI *(unconfirmed)*.
+
+**If you are a swarm admin, back up the authority key first.** Without it
+nobody can invite members or revoke them, and the swarm has to be recreated.
+Ask the admin to revoke your certificate when you leave a swarm for good.

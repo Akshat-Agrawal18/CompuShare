@@ -2,8 +2,8 @@
 
 This page lists what CompuShare v2 protects, from whom, how, and what is
 left over. It describes the code in this repository at v0.2.0. Where a
-mitigation lives in a part that is still being written (the consumer
-pipeline and the `compushare` CLI), it is marked **planned**.
+mitigation lives in a part that is still being written (the `compushare`
+CLI and its local API), it is marked **planned**.
 
 Read [privacy.md](privacy.md) first. The short version: traffic between
 peers is encrypted, but **a provider that runs your request can read it**.
@@ -83,7 +83,7 @@ Ratings are likelihood × impact for a private swarm unless stated.
 | Spoofing | An outsider poses as a member. | High | Noise authenticates the peer's Ed25519 key. The `/compushare/2/auth` handshake requires a certificate signed by the swarm authority whose subject is that same key. Until it passes, every other protocol answers `UNAUTHORIZED`, and the peer is not added to the routing table. Failures are blocked for 10 minutes. With a PSK, pnet stops outsiders before Noise. | A stolen node key plus its certificate passes until revoked. |
 | Spoofing | Forged provider records steer consumers to an attacker. | Medium | Records are signed by the provider's node key, bound to the swarm id, valid for at most an hour, and accepted only from the peer that signed them. Kademlia stores only who provides what. | A member can still advertise false throughput or free sessions; consumers rank by their own measurements. |
 | Tampering | A network attacker alters hidden states or replies. | High | Noise encrypts and authenticates every stream. Forward requests carry a step counter, and replies must echo the step and match the request's shape. | None known at the transport layer. |
-| Tampering | A malicious provider returns wrong hidden states. | High | Consumers can audit: the same step runs on a second provider for the same range and the outputs are compared. A mismatch marks peers in the local stats, and distrusted peers are never routed to again. Audits are on for the public network (**planned**, consumer pipeline). | Detection is sampled and after the fact. A range served by only one provider cannot be audited. Small, targeted changes may stay within the comparison tolerance. |
+| Tampering | A malicious provider returns wrong hidden states. | High | Consumers can audit: the same step runs on a second provider for the same range and the outputs are compared. By default 5% of steps are audited, with a relative tolerance of 0.02 (`‖a − b‖ / ‖a‖`). On a mismatch both peers are recorded in the local stats, the less trusted one is never routed to again, and if it was the primary the auditor takes over the hop. | Detection is sampled and after the fact. A range served by only one provider cannot be audited. Small, targeted changes may stay within the comparison tolerance. |
 | Info disclosure | A provider reads your prompt and response. | Certain in public mode; trust-based in a private swarm | Not mitigated technically. The consumer keeps tokenizer, embedding and output head, so providers never see token ids or logits directly, but hidden states can be inverted. Private swarms limit who can be a provider. The public network warns before the first request (**planned**, CLI). | Inherent. See [privacy.md](privacy.md). |
 | Info disclosure | A network attacker learns what you do. | Medium | Noise hides content. pnet hides that the traffic is CompuShare at all from parties without the PSK. | Who talks to whom, when, and how much is visible. Request sizes and timing reveal prompt length and generation speed. |
 | Info disclosure | Members learn which peers serve which model and range. | Low | Expected inside a swarm. Outsiders cannot query the DHT without passing the handshake. | Members see swarm topology. |

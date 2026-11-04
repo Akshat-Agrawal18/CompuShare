@@ -78,9 +78,11 @@ per prompt token (prefill). Tensors on the wire are capped at 64 MiB per
 request. Over the internet, speed is bounded by the round trips through the
 chain; a swarm on one local network is much faster.
 
-If a provider fails, the consumer can open a session on another provider for
-the same range and replay the tokens so far. A `pos` smaller than the
-session length truncates the KV cache, which also serves regeneration.
+If a provider errors or times out, the consumer opens a session on another
+provider for the same range and replays that hop's inputs from position 0.
+If no other provider serves exactly that range, it plans a new route and
+replays every token so far through it. A `pos` smaller than the session
+length truncates the KV cache, which also serves regeneration.
 
 ## Process model
 
@@ -166,11 +168,12 @@ planning uses these measurements, penalizes chains that reuse the same
 network prefix (IPv4 /24, IPv6 /48), and never uses a peer marked
 distrusted.
 
-**Audits.** A consumer can run the same step on two providers that serve the
-same range and compare the outputs. A provider whose output disagrees loses
-standing in the local stats and can be marked distrusted, after which the
-route planner skips it. This is detection after the fact, not a proof that
-any single answer is correct.
+**Audits.** On a random 5% of steps (the default), the consumer has a
+second provider for the same range recompute the step and compares the two
+outputs with a relative tolerance of 0.02. On a mismatch both are recorded,
+the less trusted one is never used again, and if that was the primary the
+auditor takes over. This is sampled detection, not a proof that any single
+answer is correct, and it needs two providers for the same range.
 
 **Public network.** `cs-net` also has a public mode with no membership:
 anyone may connect and serve. In that mode a provider can read your prompts
@@ -182,7 +185,7 @@ first, and turns audits on. Private swarms are the default.
 ```
 crates/
   compushare/      CLI binary (in progress)
-  cs-node/         provider, routing, placement, stats, chunks (consumer pipeline in progress)
+  cs-node/         provider, consumer pipeline, routing, placement, sampling, stats, chunks
   cs-net/          libp2p swarm and CompuShare protocols
   cs-proto/        wire formats (fuzzed)
   cs-identity/     keys, certificates, invites, PSKs (fuzzed)

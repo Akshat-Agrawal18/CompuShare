@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to CompuShare are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/). Before 1.0, a minor version may
+break compatibility.
+
+## [Unreleased]
+
+## [0.2.0] - unreleased
+
+A rewrite from scratch. The Go implementation (v0.1) never ran end to end
+and has been removed. v0.2 is a Rust node and a sandboxed C++ inference
+engine. See [decision 0002](docs/decisions/0002-v2-architecture.md).
+
+### Changed
+
+- **Privacy claims.** CompuShare no longer claims homomorphic or any other
+  encryption of inference. Traffic between peers is encrypted; providers
+  that run your request can read it. See [docs/privacy.md](docs/privacy.md)
+  and [decision 0001](docs/decisions/0001-privacy-guarantee.md).
+- **Layer split.** Each provider runs a contiguous range of transformer
+  blocks and downloads only those weights. The consumer keeps the
+  tokenizer, embedding and output head. Only hidden-state tensors of a
+  checked shape cross the network. Previously, providers exposed llama.cpp
+  `rpc-server` and the consumer had to hold the whole model.
+- **Private swarms by default.** Membership certificates signed by a swarm
+  authority, revocation lists, invite tokens and an optional pnet
+  pre-shared key decide who may connect. The public network is opt-in.
+- **Trust from first-hand data only.** Each consumer ranks providers by its
+  own measurements and audits. The gossiped karma system is gone.
+
+### Added
+
+- `cs-engine` (C++20, pinned llama.cpp `b12087`): head and blocks modes for
+  `llama` and `qwen2` architectures, per-session F16 KV caches with budgets,
+  a strict pipe protocol ([docs/engine-ipc.md](docs/engine-ipc.md)), and a
+  post-load sandbox: seccomp, Landlock and rlimits on Linux, Seatbelt on
+  macOS, a job object on Windows.
+- Peer protocol `/compushare/2/*` over rust-libp2p with QUIC (TCP
+  fallback), Noise, Kademlia, AutoNAT, relays and DCUtR hole punching; a
+  membership handshake; per-peer rate limits and frame limits checked
+  before allocation ([docs/protocol.md](docs/protocol.md)).
+- Signed model manifests with a BLAKE3 hash for every tensor, a publisher
+  keyring, resumable verified downloads over HTTP and from peers, and a
+  content-addressed model store.
+- Consumer pipeline with route planning across network prefixes, failover
+  with replay, and sampled audits (5% of steps by default) that stop using
+  a provider whose output disagrees.
+- Fuzz targets for every wire format, certificates, invites, manifests,
+  GGUF parsing and the engine codecs; property tests; sanitizer builds of
+  the engine in CI.
+- Release workflow: archives for Linux x86_64, macOS Apple silicon and
+  Windows x86_64, SHA-256 checksums, CycloneDX SBOMs, minisign signatures
+  ([docs/releasing.md](docs/releasing.md)).
+- `scripts/install.sh` and `scripts/install.ps1`, which refuse to install
+  unless the signature, its version and the checksum all match.
+- Documentation: [architecture](docs/architecture.md),
+  [threat model](docs/threat-model.md), [operations](docs/operations.md),
+  [security policy](SECURITY.md).
+
+### Removed
+
+- The Go implementation, its mock homomorphic-encryption engine, runtime
+  downloads of llama.cpp binaries, and gossiped karma.
+
+### Known limitations
+
+- Speed over the internet is bounded by one round trip per provider per
+  token.
+- GPU backends compile but are not tested yet. Release archives ship CPU
+  builds for Linux and Windows and Metal for macOS.
+- On Windows the engine sandbox does not restrict network or file access.
+
+[Unreleased]: https://github.com/Akshat-Agrawal18/CompuShare/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Akshat-Agrawal18/CompuShare/releases/tag/v0.2.0

@@ -7,7 +7,7 @@ exclude = ["crates/cs-proto/fuzz", "crates/cs-models/fuzz", "crates/cs-engine-ho
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 repository = "https://github.com/Akshat-Agrawal18/CompuShare"
 
 [workspace.dependencies]
