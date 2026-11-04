@@ -463,7 +463,7 @@ std::vector<uint8_t> FrameWriter::finish() && {
 }
 
 std::vector<uint8_t> encode_error(uint64_t id, ErrorCode code, std::string_view message) {
-    std::string_view m = message.substr(0, 4096);
+    std::string_view m = message.substr(0, 1024);
     std::string safe;
     if (!valid_utf8(m)) {
         safe.reserve(m.size());

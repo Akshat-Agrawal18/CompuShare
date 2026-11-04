@@ -52,6 +52,12 @@ else()
             # after sandbox lockdown pipe2() is refused and every virtual call
             # is reported as an invalid vptr.
             add_compile_options(-fno-sanitize=vptr)
+            # ggml calls its from_float converters through a pointer typed
+            # with void* (upstream; harmless on every ABI we target). clang's
+            # -fsanitize=function would stop every test on it.
+            if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+                add_compile_options(-fno-sanitize=function)
+            endif()
         endif()
     endif()
 endif()
