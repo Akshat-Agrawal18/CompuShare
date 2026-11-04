@@ -1,0 +1,30 @@
+[package]
+name = "cs-models-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: excluded from the main workspace (nightly + cargo-fuzz).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cs-models = { path = ".." }
+cs-proto = { path = "../../cs-proto" }
+
+[[bin]]
+name = "gguf_parse"
+path = "fuzz_targets/gguf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_decode"
+path = "fuzz_targets/manifest_decode.rs"
+test = false
+doc = false
+bench = false

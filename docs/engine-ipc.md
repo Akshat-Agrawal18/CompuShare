@@ -12,16 +12,30 @@ All integers are little-endian. There is no padding except where stated.
 - The host spawns one engine process per loaded model slice.
 - The engine handles one request at a time, in order. The host sends the next
   request only after it has read the response to the previous one.
-- `LOAD` is accepted exactly once, as the first request after `HELLO`. After
-  `LOAD_OK`, an engine started with `--sandbox` enters lockdown (seccomp,
-  Landlock, rlimits; see `docs/sandbox.md`) and never opens another file.
+- `HELLO` must be the first request and is accepted once. `STATS` and
+  `SHUTDOWN` are accepted at any time; anything else before `HELLO` gets
+  `BAD_STATE`.
+- `LOAD` is accepted exactly once, as the first request after `HELLO`. A
+  `LOAD` that fails with `ERROR` loads nothing and may be retried. An engine
+  started with `--sandbox` enters lockdown (seccomp, Landlock, rlimits; see
+  `docs/sandbox.md`) after a successful load and before it writes `LOAD_OK`,
+  and never opens another file. If lockdown fails it writes `ERROR`
+  (`INTERNAL`) instead and exits with status 3.
 - If the engine reads a malformed header (bad magic, version, reserved != 0,
   or a length above the limit) it writes one `ERROR` with code `BAD_FRAME`
-  and exits with status 2, because the stream can no longer be trusted.
+  (echoing the bad header's `request_id`) and exits with status 2, because
+  the stream can no longer be trusted.
 - Any other invalid request gets an `ERROR` response and the engine continues.
+- Exit status: 0 after `SHUTDOWN` or when stdin is closed between frames,
+  1 if writing to stdout fails, 2 after `BAD_FRAME` (including a header or
+  payload cut short by end of input), 3 if sandbox lockdown fails, 64 for a
+  bad command line.
 
 Command line: `cs-engine [--sandbox] [--max-frame BYTES] [--log-level LEVEL]`.
 Default `--max-frame` is 268435456 (256 MiB). The host may lower it.
+The limit applies to responses too: if a response payload would exceed it,
+the engine replies `ERROR` with `BUDGET` instead. Every response carries the
+`request_id` of the request it answers.
 
 ## Frame
 
@@ -37,6 +51,8 @@ offset size field
 ```
 
 ## Encodings used in payloads
+
+Every payload must be consumed exactly; trailing bytes are `BAD_ARG`.
 
 - `str`: `u32 len` + `len` bytes of UTF-8 (`len <= 1 MiB`, except `TOKENIZE`
   text which may be up to `max-frame`).
@@ -85,12 +101,29 @@ session length is `pos + n_tokens`, which must be `<= n_ctx`. The response is
 a `TENSOR` with the same `n_tokens` and dtype as the request: the hidden state
 after the last block in the loaded range.
 
-Head mode output: `EMBED` returns the token embeddings (input to layer 0).
+Head mode output: `EMBED` returns the token embeddings (input to layer 0)
+as an `f32` tensor.
 `LOGITS` applies the final RMSNorm and output projection to its input (the
-hidden state after the last layer).
+hidden state after the last layer). `LOGITS_OK` values are finite; `n_rows` is
+1 when `only_last` is set, otherwise the input's `n_tokens`.
 
-Opening a session whose id exists, or exceeding `max_sessions` or
-`kv_budget_bytes`, returns `ERROR` with `BUDGET` or `BAD_STATE`.
+`OPEN_SESSION`, `CLOSE_SESSION` and `SHUTDOWN` reply `OK` on success. Every
+request is answered either by its success type from the table or by `ERROR`;
+any other reply is a protocol violation and the host kills the engine.
+
+Opening a session whose id exists returns `BAD_STATE`; exceeding
+`max_sessions` or `kv_budget_bytes` returns `BUDGET`. `n_ctx` outside
+`1..n_ctx_max` returns `BAD_ARG`. In `FORWARD`, `pos` greater than the session
+length returns `BAD_ARG` and `pos + n_tokens > n_ctx` returns `BUDGET`; a
+`FORWARD` rejected for its arguments leaves the session unchanged. An unknown
+session returns `BAD_STATE`.
+
+Tokenizer: `TOKENIZE` with `add_bos = 1` puts the model's BOS token first if
+the model has one. `TEXT` is the concatenation of each token's text piece;
+special tokens (BOS, EOS, ...) produce no text.
+
+`requests_served` in `STATS_OK` counts the successful responses sent before
+this one.
 
 ## Error codes
 

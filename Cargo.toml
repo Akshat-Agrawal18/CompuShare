@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["crates/cs-proto/fuzz", "crates/cs-models/fuzz", "crates/cs-engine-host/fuzz"]
 
 [workspace.package]
 version = "0.2.0"
@@ -8,6 +9,50 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.85"
 repository = "https://github.com/Akshat-Agrawal18/CompuShare"
+
+[workspace.dependencies]
+# Internal crates.
+cs-proto = { path = "crates/cs-proto" }
+cs-identity = { path = "crates/cs-identity" }
+cs-models = { path = "crates/cs-models" }
+cs-engine-host = { path = "crates/cs-engine-host" }
+
+# Errors and logging.
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+# Async.
+futures = "0.3"
+tokio = { version = "1.47", features = ["rt", "macros", "io-util", "process", "time", "sync", "fs"] }
+
+# Crypto and encoding. ed25519-dalek 2 matches libp2p-identity.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
+getrandom = "0.3"
+blake3 = "1.8"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = "0.22"
+hex = "0.4"
+
+# HTTP (rustls only, never OpenSSL).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "http2"] }
+
+# Testing.
+proptest = "1.7"
+tempfile = "3.20"
+
+# Networking, node and CLI (cs-net, cs-node, compushare).
+libp2p = { version = "0.57.1", default-features = false, features = ["tokio", "macros", "quic", "tcp", "dns", "noise", "yamux", "identify", "ping", "kad", "relay", "dcutr", "autonat", "pnet", "request-response", "ed25519"] }
+anyhow = "1.0"
+async-trait = "0.1"
+clap = { version = "4.6", features = ["derive", "env"] }
+directories = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio-stream = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

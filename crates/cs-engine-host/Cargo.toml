@@ -1,11 +1,30 @@
 [package]
 name = "cs-engine-host"
+description = "CompuShare v2 host side of the cs-engine pipe protocol: frame codec, process supervision and a typed async client."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cs-proto.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+# `cs-engine-mock` is a test double that speaks the protocol with fake math.
+# It is never installed or used in production; tests find it through
+# CARGO_BIN_EXE_cs-engine-mock.
+[[bin]]
+name = "cs-engine-mock"
+path = "src/bin/cs-engine-mock.rs"
+test = false
+doc = false
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

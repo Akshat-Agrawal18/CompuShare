@@ -1,11 +1,25 @@
 [package]
 name = "cs-identity"
+description = "CompuShare v2 identity: node keys, swarm authorities, membership certificates, revocations, invites and pnet keys."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cs-proto.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+blake3.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
