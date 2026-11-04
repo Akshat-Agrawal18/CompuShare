@@ -4,6 +4,7 @@ NumPy reference (tools/reference.py) and the protocol document."""
 from __future__ import annotations
 
 import os
+import platform
 import struct
 import subprocess
 import sys
@@ -17,6 +18,14 @@ import slice_gguf
 
 RNG = np.random.default_rng(7)
 SID = bytes(range(16))
+
+# Tolerance for F32 models against the float64 NumPy reference. The KV cache is
+# F16. On ARM CPUs with fp16 support (Apple silicon), ggml's F16 dot products
+# add partial sums in F16, which costs about 1e-3 relative accuracy. llama.cpp
+# does the same, and test_oracle checks that the engine matches llama.cpp
+# bit for bit there, so the looser bound here only covers ggml's rounding.
+_ARM = (os.environ.get("CS_TEST_ARCH") or platform.machine()).lower() in ("arm64", "aarch64")
+F32_TOL = 2e-3 if _ARM else 2e-4
 
 
 def rel(a: np.ndarray, b: np.ndarray) -> float:
@@ -46,8 +55,8 @@ def test_hello_and_load(spawn, models):
 
 
 @pytest.mark.parametrize("name,tol", [
-    ("tiny-f32", 2e-4), ("tiny-mha-f32", 2e-4), ("tiny-llama3-f32", 2e-4),
-    ("tiny-yarn-f32", 2e-4), ("tiny-qwen2-f32", 2e-4), ("tiny-f16", 5e-3),
+    ("tiny-f32", F32_TOL), ("tiny-mha-f32", F32_TOL), ("tiny-llama3-f32", F32_TOL),
+    ("tiny-yarn-f32", F32_TOL), ("tiny-qwen2-f32", F32_TOL), ("tiny-f16", 5e-3),
     ("tiny-q8_0", 5e-2),
 ])
 def test_blocks_match_reference(spawn, models, name, tol):
@@ -92,7 +101,7 @@ def test_pipeline_logits_match_reference(spawn, models, name, slices):
     ref = reference.Model(str(models / f"{name}.gguf"))
     _, run = pipeline(spawn, models, name, 4, slices)
     ids = [1] + list(RNG.integers(3, 448, 15))
-    assert rel(run(ids, 0), ref.full(ids)) <= 2e-4
+    assert rel(run(ids, 0), ref.full(ids)) <= F32_TOL
 
 
 def test_greedy_decode(spawn, models):
