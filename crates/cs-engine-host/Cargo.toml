@@ -22,6 +22,16 @@ path = "src/bin/cs-engine-mock.rs"
 test = false
 doc = false
 
+# Job object around the engine process (src/winjob.rs). Already in
+# Cargo.lock through tokio.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true

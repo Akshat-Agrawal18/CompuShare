@@ -1,5 +1,5 @@
 // cs-engine: CompuShare inference engine. Protocol: docs/engine-ipc.md.
-//   cs-engine [--sandbox] [--max-frame BYTES] [--log-level LEVEL]
+//   cs-engine [--sandbox] [--cpu-only] [--max-frame BYTES] [--log-level LEVEL]
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +26,8 @@ constexpr int kExitUsage = 64;
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: cs-engine [--sandbox] [--max-frame BYTES] [--log-level LEVEL]\n"
+                 "usage: cs-engine [--sandbox] [--cpu-only] [--max-frame BYTES] [--log-level LEVEL]\n"
+                 "  --cpu-only   compute on the CPU even if a GPU backend is available\n"
                  "  --max-frame  %u..%u (default %u)\n"
                  "  --log-level  error|warn|info|debug (default warn)\n",
                  cs::proto::kMinMaxFrame, cs::proto::kDefaultMaxFrame,
@@ -55,11 +56,14 @@ bool parse_u32(const char* s, uint32_t& out) {
 
 int main(int argc, char** argv) {
     bool sandbox = false;
+    bool cpu_only = false;
     uint32_t max_frame = cs::proto::kDefaultMaxFrame;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--sandbox") {
             sandbox = true;
+        } else if (a == "--cpu-only") {
+            cpu_only = true;
         } else if (a == "--max-frame" && i + 1 < argc) {
             if (!parse_u32(argv[++i], max_frame) || max_frame < cs::proto::kMinMaxFrame ||
                 max_frame > cs::proto::kDefaultMaxFrame) {
@@ -89,7 +93,7 @@ int main(int argc, char** argv) {
 
     int rc = kExitOk;
     {
-        cs::Engine engine(max_frame);
+        cs::Engine engine(max_frame, cpu_only);
         std::vector<uint8_t> payload;
         for (;;) {
             uint8_t hdr_bytes[cs::proto::kHeaderSize];

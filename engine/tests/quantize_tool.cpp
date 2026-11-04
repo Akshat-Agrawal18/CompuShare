@@ -1,6 +1,7 @@
 // cs-test-quantize IN.gguf OUT.gguf TYPE
 // Copies a GGUF, quantizing every 2-D F32 weight whose rows fit TYPE's block
 // size (e.g. q4_k, q6_k, q4_0). Test helper: gguf-py cannot write K-quants.
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -8,6 +9,21 @@
 
 #include "ggml.h"
 #include "gguf.h"
+
+namespace {
+
+// ASCII case-insensitive equality (strcasecmp is POSIX-only; MSVC lacks it).
+bool iequals(const char* a, const char* b) {
+    for (; *a != '\0' && *b != '\0'; ++a, ++b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b))) {
+            return false;
+        }
+    }
+    return *a == *b;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     if (argc != 4) {
@@ -17,7 +33,7 @@ int main(int argc, char** argv) {
     ggml_type qtype = GGML_TYPE_COUNT;
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         const char* n = ggml_type_name(static_cast<ggml_type>(t));
-        if (n != nullptr && strcasecmp(n, argv[3]) == 0) qtype = static_cast<ggml_type>(t);
+        if (n != nullptr && iequals(n, argv[3])) qtype = static_cast<ggml_type>(t);
     }
     if (qtype == GGML_TYPE_COUNT) {
         std::fprintf(stderr, "unknown type %s\n", argv[3]);

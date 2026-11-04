@@ -1,6 +1,8 @@
-//! Secret-file helpers: create-only atomic writes with owner-only permissions.
+//! Secret-file helpers: create-only atomic writes with owner-only permissions
+//! (mode `0600` on Unix, an explicit user + `SYSTEM` DACL on Windows, see
+//! `winacl`).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -39,8 +41,14 @@ fn ensure_parent(path: &Path) -> Result<PathBuf, IdentityError> {
     Ok(parent)
 }
 
+#[cfg(windows)]
 fn open_new_private(path: &Path) -> std::io::Result<File> {
-    let mut o = OpenOptions::new();
+    crate::winacl::create_new_private(path)
+}
+
+#[cfg(not(windows))]
+fn open_new_private(path: &Path) -> std::io::Result<File> {
+    let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -52,7 +60,9 @@ fn open_new_private(path: &Path) -> std::io::Result<File> {
 
 /// Write `contents` to `path` atomically, failing with
 /// [`IdentityError::AlreadyExists`] if `path` exists. The file is created
-/// with mode `0600` on Unix.
+/// with mode `0600` on Unix and, on Windows, with a protected DACL that
+/// grants access to the current user and `SYSTEM` only. The hard link below
+/// shares that security descriptor.
 ///
 /// The data goes to a temporary file in the same directory, is fsynced, and
 /// is then hard-linked into place; `link(2)` fails if the target exists, so
@@ -92,7 +102,9 @@ pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> Result<(), Iden
 }
 
 /// Read a small secret file, refusing files that are readable or writable by
-/// group or others on Unix, and files larger than `max` bytes.
+/// group or others on Unix, files whose DACL grants access to anyone but the
+/// current user, `SYSTEM` and `Administrators` on Windows, and files larger
+/// than `max` bytes.
 pub(crate) fn read_private(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
     let f = File::open(path).map_err(|e| io_err(path, e))?;
     let meta = f.metadata().map_err(|e| io_err(path, e))?;
@@ -110,6 +122,8 @@ pub(crate) fn read_private(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>
             });
         }
     }
+    #[cfg(windows)]
+    crate::winacl::check_private(&f, path)?;
     if meta.len() > max as u64 {
         return Err(IdentityError::Format("file too large"));
     }

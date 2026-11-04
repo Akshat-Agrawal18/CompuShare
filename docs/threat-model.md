@@ -97,7 +97,7 @@ Ratings are likelihood × impact for a private swarm unless stated.
 
 | STRIDE | Threat | Rating | Mitigation | Residual risk |
 | --- | --- | --- | --- | --- |
-| Elevation | The authority key leaks. | High impact | Keep it on the admin machine, offline when possible. Key files are written with mode `0600`, never overwritten, and refused if group or others can read them (Unix). | Total: the holder can admit anyone. Recovery means a new swarm and new invites. |
+| Elevation | The authority key leaks. | High impact | Keep it on the admin machine, offline when possible. Key files are written owner-only and never overwritten: mode `0600` on Unix, refused if group or others can read them; on Windows a protected DACL for the current user and `SYSTEM`, refused if any other account or group (`Everyone`, `Users`, `Authenticated Users`, ...) except `Administrators` may read or change them. | Total: the holder can admit anyone. Recovery means a new swarm and new invites. |
 | Spoofing | An invite token leaks. | Medium | The certificate inside names the invitee's own node key, so it is useless without that key. | If the token carries a PSK, the leaker learns the PSK and bootstrap addresses. The handshake still stops them, but pnet no longer hides the swarm from them. Rotate the PSK if that matters. |
 | Elevation | A revoked member keeps access. | Medium | Revocation lists are authority-signed and spread at every handshake. A node that receives a newer list drops connected peers it now revokes. | Nodes that have not yet received the list still accept the revoked peer. Certificates also expire. |
 | Tampering | Clock manipulation to use an expired certificate. | Low | 5-minute skew tolerance for certificates, 2 minutes for records. | A node with a badly wrong clock may accept a recently expired certificate. |
@@ -106,9 +106,9 @@ Ratings are likelihood × impact for a private swarm unless stated.
 
 | STRIDE | Threat | Rating | Mitigation | Residual risk |
 | --- | --- | --- | --- | --- |
-| Elevation | Input from the network triggers a memory bug in ggml or the engine. | Medium | The node checks every tensor first (dtype, `n_embd`, finite values, position, context). The engine checks again. The pipe protocol is fuzzed. The engine is built with stack protector, `_FORTIFY_SOURCE=3`, PIE, full RELRO and CET, and locks down after loading (table below). | On Windows and macOS the lockdown is weaker (below). |
+| Elevation | Input from the network triggers a memory bug in ggml or the engine. | Medium | The node checks every tensor first (dtype, `n_embd`, finite values, position, context). The engine checks again. The pipe protocol is fuzzed. The engine is built with stack protector, `_FORTIFY_SOURCE=3`, PIE, full RELRO and CET (`/GS`, CFG, ASLR and DEP with MSVC), and locks down after loading (table below). | On Windows and macOS the lockdown is weaker (below). |
 | Elevation | A compromised engine attacks the node. | Medium | Replies are length-checked and fully decoded; any protocol violation kills the engine. The engine runs with a cleared environment. | A compromised engine can return wrong numbers that pass shape checks. |
-| Info disclosure | A compromised engine leaks prompts it processes. | Medium | Linux: no sockets, no file opens, no exec. macOS: no network, no writes, no exec. | Windows: not enforced by the OS. A compromised engine there can open sockets and files as your user. |
+| Info disclosure | A compromised engine leaks prompts it processes. | Medium | Linux: no sockets, no file opens, no exec. macOS: no network, no writes, no exec; with the CPU backend also no file reads. Windows: no child processes, no writes to your files, no access to your other processes. | Windows: network is not restricted, so a compromised engine there can send what it processes anywhere, and can read any file your user can. macOS with Metal: file reads are allowed. |
 
 ### B3: model data
 
@@ -124,7 +124,7 @@ Ratings are likelihood × impact for a private swarm unless stated.
 | STRIDE | Threat | Rating | Mitigation | Residual risk |
 | --- | --- | --- | --- | --- |
 | Spoofing | Another local user or a web page calls the local API. | Medium | The API listens on 127.0.0.1 only and needs a bearer token; a browser cannot attach the header cross-origin without CORS consent (**planned**, `compushare serve`). | Any process running as you can read the token. |
-| Info disclosure | Another local user reads your keys. | Medium | Unix: key files and stats files are mode `0600`, and keys with looser modes are refused. | Windows: no permission check; files inherit the ACLs of your profile directory. |
+| Info disclosure | Another local user reads your keys. | Medium | Unix: key files and stats files are mode `0600`, and keys with looser modes are refused. Windows: key and PSK files are created with a protected DACL (you and `SYSTEM`), and loading refuses a missing DACL or any allow entry that gives read, write, delete or permission changes to anyone else except `Administrators`. | Windows: administrators can read keys. Stats files and the directories the node creates keep inherited ACLs. |
 
 ### B4: build and release
 
@@ -142,17 +142,21 @@ exits with status 3. Source: `engine/src/sandbox.cpp`.
 
 | Control | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| Mechanism | seccomp-BPF allowlist, Landlock, `no_new_privs`, rlimits | `sandbox_init` (Seatbelt) profile, rlimits | Job object |
-| Network | Denied: `socket`, `connect` and friends fail with `EPERM`; Landlock ABI 4+ also denies TCP bind and connect | Denied (`deny network*`) | **Not restricted** |
-| Open files | Denied: every `open*` fails; Landlock (ABI 1+) with no rules denies all filesystem access | Reads **allowed**; writes denied (`deny file-write*`) | **Not restricted** |
-| Start programs | Denied: `execve` blocked; `clone` allowed only for threads | Denied (`deny process-exec*`, `deny process-fork`) | Denied: active process limit of 1 |
-| New executable memory | Denied with the CPU backend; allowed with a GPU backend (drivers need it) | Not restricted | Not restricted |
-| Device `ioctl` | Denied with the CPU backend; allowed with a GPU backend | Not restricted | Not restricted |
-| Signals | Only to itself (`kill`, `tgkill` checked) | Not restricted | n/a |
-| Core dumps and debugging | `RLIMIT_CORE` 0, not dumpable | `RLIMIT_CORE` 0 | Dies on unhandled exception |
-| File descriptors | Capped at the highest open fd | Capped at 64 | n/a |
-| Other | Wrong CPU ABI (i386, x32) kills the process | | UI restrictions: no clipboard, desktop switching, global atoms, or handles of other processes |
-| If unavailable | Landlock missing: warning, seccomp still applies. seccomp missing or unsupported CPU: engine refuses to run sandboxed | `sandbox_init` failure: engine refuses | Job object failure: engine refuses |
+| Mechanism | seccomp-BPF allowlist, Landlock, `no_new_privs`, rlimits | `sandbox_init` (Seatbelt) SBPL profile, rlimits | Job objects (host and engine), process mitigation policies, privileges removed, Low integrity token |
+| Network | Denied: `socket`, `connect` and friends fail with `EPERM`; Landlock ABI 4+ also denies TCP bind and connect | Denied (`deny network*`; with the CPU backend `deny default` also denies creating sockets) | **Not restricted** |
+| Read files | Denied: every `open*` fails; Landlock (ABI 1+) with no rules denies all filesystem access | CPU backend: denied except `/dev/null`, `/dev/random`, `/dev/urandom`. Metal: **allowed** | **Allowed** for everything the user can read (Low integrity blocks writes up, not reads) |
+| Write or create files | Denied | Denied (`deny file-write*`) | Denied for the user's files, registry keys and other Medium objects (no-write-up). Low-integrity locations (`AppData\LocalLow`) stay writable |
+| Start programs | Denied: `execve` blocked; `clone` allowed only for threads | Denied (`deny process-exec*`, `deny process-fork`) | Denied: active process limit of 1 in both jobs; child-process mitigation where Windows accepts it at run time |
+| Other processes of the user | Signals only to itself (`kill`, `tgkill` checked); `ptrace` and `process_vm_*` denied | CPU backend: signals only to itself, no Mach service lookups. Metal: not restricted | Cannot open them for memory access or injection (no-read-up / no-write-up on process objects) |
+| New executable memory | Denied with the CPU backend; allowed with a GPU backend (drivers need it) | Not restricted | Denied with the CPU backend (Arbitrary Code Guard); allowed with a GPU backend |
+| DLL / library loading | No file opens, so nothing new can be loaded | No file reads (CPU backend) | No remote or Low-label images; System32 preferred; no AppInit DLLs, LSPs, hooks or IMEs |
+| Device `ioctl` | Denied with the CPU backend; allowed with a GPU backend | CPU backend: no IOKit. Metal: not restricted | Not restricted |
+| Privileges | `no_new_privs` | n/a | Every privilege removed except `SeChangeNotifyPrivilege` |
+| Core dumps and debugging | `RLIMIT_CORE` 0, not dumpable | `RLIMIT_CORE` 0 | Dies on unhandled exception (no dialog); strict handle checks |
+| File descriptors / handles | Capped at the highest open fd | Capped at 64 | Not capped |
+| Lifetime | Dies with the node through the pipes | Dies with the node through the pipes | Killed by the kernel when the node's job handle closes, even if the node crashes |
+| Other | Wrong CPU ABI (i386, x32) kills the process | `sandbox_init` is deprecated | UI restrictions: no clipboard, desktop switching, global atoms, or USER handles of other processes |
+| If unavailable | Landlock missing: warning, seccomp still applies. seccomp missing or unsupported CPU: engine refuses to run sandboxed | rlimit or `sandbox_init` failure: engine refuses | Job, mitigation, privilege or integrity failure: engine refuses. Host job failure: the node does not start the engine. Child-process policy refused: warning only |
 
 What this means in practice:
 
@@ -160,16 +164,24 @@ What this means in practice:
   its pipes, and little else. With a GPU backend the filter is looser
   (`mmap`, `mprotect` and `ioctl` are allowed), so the driver becomes part of
   the attack surface.
-- **macOS** stops network access, writes and new processes, but a
-  compromised engine can still read any file your user can read. It cannot
-  send what it reads anywhere except back through its own pipe to the node.
-- **Windows** only stops child processes and some UI access. A compromised
-  engine there runs with your user's full network and file access. Prefer
-  Linux for providers on untrusted networks or in the public network.
+- **macOS with the CPU backend** is close to Linux for files and network: a
+  compromised engine cannot open, create or connect anything. There is no
+  system-call filter, so the kernel attack surface is unchanged. **With
+  Metal** (the default when the Mac has a GPU) it can still read any file
+  your user can, though it cannot send what it reads anywhere except back
+  through its own pipe to the node. Start the engine with `--cpu-only` for
+  the strict profile.
+- **Windows** stops child processes, new executable code (CPU backend),
+  writes to your files and access to your other processes, but **not
+  network access or file reads**. A compromised engine there can read your
+  files and send them, and the prompts it processes, over the network.
+  Prefer Linux for providers on untrusted networks or in the public network.
 - `sandbox_init` is a deprecated macOS API. It still works on current
   macOS, but may stop working in a future release.
-- The Linux sandbox is tested in CI (`test_sandbox`). The GPU relaxations and
-  the macOS and Windows sandboxes are built in CI but not exercised by tests.
+- The Linux sandbox is tested in CI (`test_sandbox`, `pytest_e2e`); the
+  macOS CPU profile (`test_sandbox_macos`) and the Windows lockdown
+  (`test_sandbox_windows`) are tested on their CI runners. The GPU
+  relaxations and the macOS Metal profile are not exercised by tests.
 
 ## Residual risk summary
 
@@ -181,7 +193,8 @@ What this means in practice:
   audits and only where a second provider serves the same range.
 - **Authority key compromise** compromises the swarm. Keep the key offline;
   recovery is a new swarm.
-- **Weak engine isolation on Windows** and file-read access on macOS.
-  Run public-facing providers on Linux.
+- **Weaker engine isolation on Windows** (network and file reads open) and
+  file-read access on macOS with Metal. Run public-facing providers on
+  Linux.
 - **Traffic analysis** reveals who uses whom and how much.
 - **Public mode has no admission control.** It is opt-in for that reason.

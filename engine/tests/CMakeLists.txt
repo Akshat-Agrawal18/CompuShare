@@ -27,8 +27,14 @@ endfunction()
 cs_engine_test(test_protocol)
 cs_engine_test(test_engine)
 cs_engine_test(test_oracle)
+# One lockdown test per OS. Each locks down for good: the Linux one in a
+# forked child, the macOS and Windows ones as their whole test process.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     cs_engine_test(test_sandbox)
+elseif(APPLE)
+    cs_engine_test(test_sandbox_macos)
+elseif(WIN32)
+    cs_engine_test(test_sandbox_windows)
 endif()
 
 add_test(NAME pytest_e2e

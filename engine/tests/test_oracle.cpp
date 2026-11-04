@@ -1,6 +1,26 @@
 // Strongest oracle: head + blocks (split across two stages, via slices where
 // available) must reproduce llama.cpp's own llama_decode logits on the same
 // GGUF, for a whole prompt and for token-by-token decoding.
+//
+// Both sides run the same ggml CPU kernels: the engine is created CPU-only
+// (cstest::Client) and llama.cpp gets no GPU devices, no operator offload and
+// no repacked weight layouts. Prompts stay below 32 tokens, the batch size
+// from which llama.cpp would hand matrix products to an ACCEL (BLAS/Accelerate)
+// backend. Whole-prompt and prefill logits then come out bit-identical
+// (x86-64, measured). Single-token decode differs slightly, most likely
+// because the attention reductions run over KV views of different length (llama.cpp
+// pads its cache and masks the padding), which changes summation order.
+// Tolerances are per weight type, relative to max|logit|:
+//
+//   kTolFloat  F32 weights: measured decode differences up to ~3e-5.
+//   kTolQuant  F16 / Q8_0 / Q4_0 / K-quants: ggml rounds the activations to
+//              F16 / Q8_0 / Q8_K for these dot products, so a summation-order
+//              difference can move an input by a whole rounding step;
+//              measured up to ~3e-4 (F16 decode).
+//
+// The GPU test at the end compares a GPU backend (e.g. Metal) against the CPU
+// reference; GPU kernels dequantize weights instead of quantizing
+// activations and accumulate in a different order, hence its looser bounds.
 #include <cstdio>
 
 #include "llama.h"
@@ -22,6 +42,10 @@ struct LlamaRef {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
         mp.use_extra_bufts = extra_bufts;
+        // No GPU devices at all (an empty, null-terminated list), so llama.cpp
+        // cannot place weights, KV cache or offloaded ops on Metal/CUDA/...
+        static ggml_backend_dev_t no_devices[] = {nullptr};
+        mp.devices = no_devices;
         model = llama_model_load_from_file(path.c_str(), mp);
         CHECK_MSG(model != nullptr, path);
         llama_context_params cp = llama_context_default_params();
@@ -32,6 +56,7 @@ struct LlamaRef {
         cp.n_threads = 2;
         cp.n_threads_batch = 2;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.op_offload = false;
         ctx = llama_init_from_model(model, cp);
         CHECK(ctx != nullptr);
         n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -67,7 +92,10 @@ struct LlamaRef {
 struct Pipeline {
     Client head, s1, s2;
     uint32_t E = 0;
-    Pipeline(const std::string& base, uint32_t n_layer, bool use_slices) {
+    Pipeline(const std::string& base, uint32_t n_layer, bool use_slices, bool cpu_only = true)
+        : head(cs::proto::kDefaultMaxFrame, cpu_only),
+          s1(cs::proto::kDefaultMaxFrame, cpu_only),
+          s2(cs::proto::kDefaultMaxFrame, cpu_only) {
         const uint32_t half = n_layer / 2;
         const std::string full = base + ".gguf";
         head.hello();
@@ -108,19 +136,30 @@ void compare(const char* what, const std::vector<float>& ours, const std::vector
     CHECK_MSG(d <= tol * scale, what);
 }
 
-void check_model(const std::string& name, uint32_t n_layer, bool slices, float tol) {
+// Relative tolerances (|diff| <= tol * max|logit|); see the header comment.
+constexpr float kTolFloat = 1e-4f;
+constexpr float kTolQuant = 1e-3f;
+// GPU backend vs CPU reference. Observed on the macOS-14 CI runner's
+// paravirtual Metal device (whole prompt): ~1e-3 relative for F32 weights,
+// ~1.7e-3 for F16, ~1.7e-2 to 2.5e-2 for quantized weights, where only the
+// CPU side quantizes activations. Bounds are ~2-5x those values.
+constexpr float kTolGpuFloat = 5e-3f;
+constexpr float kTolGpuQuant = 5e-2f;
+
+void check_model(const std::string& name, uint32_t n_layer, bool slices, float tol,
+                 bool cpu_only = true) {
     const std::string base = model(name);
     // Whole prompt.
     {
         LlamaRef ref(base + ".gguf");
-        Pipeline p(base, n_layer, slices);
+        Pipeline p(base, n_layer, slices, cpu_only);
         const auto ids = prompt(24, static_cast<uint32_t>(ref.n_vocab), 3);
         compare((name + " prompt").c_str(), p.run(ids, 0), ref.decode(ids, 0), tol);
     }
     // Prefill then token-by-token decode.
     {
         LlamaRef ref(base + ".gguf");
-        Pipeline p(base, n_layer, slices);
+        Pipeline p(base, n_layer, slices, cpu_only);
         const auto ids = prompt(20, static_cast<uint32_t>(ref.n_vocab), 4);
         const std::vector<int32_t> pre(ids.begin(), ids.begin() + 8);
         compare((name + " prefill").c_str(), p.run(pre, 0), ref.decode(pre, 0), tol);
@@ -139,17 +178,31 @@ void check_model(const std::string& name, uint32_t n_layer, bool slices, float t
 
 }  // namespace
 
-TEST(oracle_tiny_f32) { check_model("tiny-f32", 4, true, 1e-4f); }
-TEST(oracle_tiny_f32_full_file) { check_model("tiny-f32", 4, false, 1e-4f); }
-TEST(oracle_tiny_q8_0) { check_model("tiny-q8_0", 4, true, 1e-3f); }
-TEST(oracle_tiny_f16) { check_model("tiny-f16", 4, false, 1e-3f); }
-TEST(oracle_tiny_q4_0) { check_model("tiny-q4_0", 4, false, 1e-3f); }
-TEST(oracle_mha_linear_rope) { check_model("tiny-mha-f32", 4, false, 1e-4f); }
-TEST(oracle_llama3_rope_freqs_tied) { check_model("tiny-llama3-f32", 4, true, 1e-4f); }
-TEST(oracle_yarn) { check_model("tiny-yarn-f32", 4, false, 1e-4f); }
-TEST(oracle_qwen2) { check_model("tiny-qwen2-f32", 4, true, 1e-4f); }
-TEST(oracle_wide_q4_k) { check_model("wide-q4_k", 2, true, 1e-3f); }
-TEST(oracle_wide_q6_k) { check_model("wide-q6_k", 2, false, 1e-3f); }
+TEST(oracle_tiny_f32) { check_model("tiny-f32", 4, true, kTolFloat); }
+TEST(oracle_tiny_f32_full_file) { check_model("tiny-f32", 4, false, kTolFloat); }
+TEST(oracle_tiny_q8_0) { check_model("tiny-q8_0", 4, true, kTolQuant); }
+TEST(oracle_tiny_f16) { check_model("tiny-f16", 4, false, kTolQuant); }
+TEST(oracle_tiny_q4_0) { check_model("tiny-q4_0", 4, false, kTolQuant); }
+TEST(oracle_mha_linear_rope) { check_model("tiny-mha-f32", 4, false, kTolFloat); }
+TEST(oracle_llama3_rope_freqs_tied) { check_model("tiny-llama3-f32", 4, true, kTolFloat); }
+TEST(oracle_yarn) { check_model("tiny-yarn-f32", 4, false, kTolFloat); }
+TEST(oracle_qwen2) { check_model("tiny-qwen2-f32", 4, true, kTolFloat); }
+TEST(oracle_wide_q4_k) { check_model("wide-q4_k", 2, true, kTolQuant); }
+TEST(oracle_wide_q6_k) { check_model("wide-q6_k", 2, false, kTolQuant); }
+
+// The engine on its default device. Where a GPU backend is built in and a
+// device is present (Metal on macOS CI) this checks the GPU path against the
+// CPU reference; elsewhere it repeats the CPU comparison with the GPU bounds.
+TEST(oracle_default_device) {
+    const bool gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+    std::printf("    default device: %s\n", gpu ? "GPU" : "CPU");
+    check_model("tiny-f32", 4, true, kTolGpuFloat, false);
+    check_model("tiny-llama3-f32", 4, true, kTolGpuFloat, false);
+    check_model("tiny-f16", 4, false, kTolGpuFloat, false);
+    check_model("tiny-q8_0", 4, true, kTolGpuQuant, false);
+    check_model("wide-q4_k", 2, true, kTolGpuQuant, false);
+    check_model("wide-q6_k", 2, false, kTolGpuQuant, false);
+}
 
 // llama.cpp with its default CPU weight layouts (repacked / AMX kernels where
 // the CPU has them): different kernels, so only approximately equal.

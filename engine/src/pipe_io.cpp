@@ -1,6 +1,7 @@
 #include "pipe_io.hpp"
 
 #include <cerrno>
+#include <cstdio>
 
 #if defined(_WIN32)
 #include <fcntl.h>

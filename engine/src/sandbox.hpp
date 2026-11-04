@@ -10,8 +10,14 @@ struct Report {
     bool seccomp = false;
     int landlock_abi = 0;  // 0 = Landlock unavailable
     bool rlimits = false;
-    bool job_object = false;     // Windows
-    bool seatbelt = false;       // macOS
+    bool job_object = false;          // Windows
+    bool mitigations = false;         // Windows: ACG (CPU), extension points, image load, strict handles
+    bool no_dynamic_code = false;     // Windows: Arbitrary Code Guard on
+    bool child_process_policy = false;  // Windows: optional, the job already blocks children
+    bool privileges_dropped = false;  // Windows
+    bool low_integrity = false;       // Windows
+    bool seatbelt = false;            // macOS
+    bool seatbelt_strict = false;     // macOS: deny-default profile (CPU backend)
     std::string summary() const;
 };
 

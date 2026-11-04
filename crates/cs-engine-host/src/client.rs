@@ -146,6 +146,9 @@ pub struct Engine {
     hello: Option<HelloInfo>,
     load: Option<LoadParams>,
     model: Option<ModelInfo>,
+    /// Job object holding the current process; closing it kills the engine.
+    #[cfg(windows)]
+    job: Option<crate::winjob::EngineJob>,
 }
 
 fn forward_stderr(stderr: tokio::process::ChildStderr, pid: Option<u32>) {
@@ -209,6 +212,8 @@ impl Engine {
             hello: None,
             load: None,
             model: None,
+            #[cfg(windows)]
+            job: None,
         };
         e.start().await?;
         Ok(e)
@@ -240,6 +245,24 @@ impl Engine {
             source,
         })?;
         let pid = child.id();
+        #[cfg(windows)]
+        {
+            let job = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("child has no process handle"))
+                .and_then(|h| crate::winjob::EngineJob::assign(h, self.cfg.sandbox));
+            match job {
+                Ok(j) => self.job = Some(j),
+                Err(source) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(EngineError::Spawn {
+                        path: self.cfg.binary.clone(),
+                        source,
+                    });
+                }
+            }
+        }
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -308,10 +331,9 @@ impl Engine {
             layer_start,
             layer_end,
         } = p.mode
+            && layer_start >= layer_end
         {
-            if layer_start >= layer_end {
-                return Err(EngineError::InvalidRequest("empty layer range".into()));
-            }
+            return Err(EngineError::InvalidRequest("empty layer range".into()));
         }
         match self.call(Request::Load(p.clone())).await? {
             Response::LoadOk(m) => {
@@ -322,12 +344,12 @@ impl Engine {
                 {
                     return Err(self.violation(format!("implausible LOAD_OK {m:?}")).await);
                 }
-                if let LoadMode::Blocks { layer_end, .. } = p.mode {
-                    if layer_end > m.n_layer {
-                        return Err(self
-                            .violation("LOAD_OK n_layer smaller than loaded range".into())
-                            .await);
-                    }
+                if let LoadMode::Blocks { layer_end, .. } = p.mode
+                    && layer_end > m.n_layer
+                {
+                    return Err(self
+                        .violation("LOAD_OK n_layer smaller than loaded range".into())
+                        .await);
                 }
                 tracing::info!(arch = %m.arch, n_layer = m.n_layer, n_embd = m.n_embd, weights = m.weights_bytes, "engine loaded model");
                 self.model = Some(m.clone());

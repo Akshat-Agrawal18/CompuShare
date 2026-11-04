@@ -497,13 +497,13 @@ impl TrustAnchor {
         if new.list.swarm_id != self.swarm_id {
             return Err(CertError::WrongSwarm);
         }
-        if let Some(cur) = current {
-            if new.list.version <= cur.version {
-                return Err(CertError::StaleRevocations {
-                    current: cur.version,
-                    new: new.list.version,
-                });
-            }
+        if let Some(cur) = current
+            && new.list.version <= cur.version
+        {
+            return Err(CertError::StaleRevocations {
+                current: cur.version,
+                new: new.list.version,
+            });
         }
         Ok(new.list)
     }

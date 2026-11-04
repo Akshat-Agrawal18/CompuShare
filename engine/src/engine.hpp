@@ -20,7 +20,9 @@ struct HParams;
 
 class Engine {
 public:
-    explicit Engine(uint32_t max_frame = proto::kDefaultMaxFrame);
+    // cpu_only: never use a GPU device, even when one is compiled in and
+    // present (`cs-engine --cpu-only`).
+    explicit Engine(uint32_t max_frame = proto::kDefaultMaxFrame, bool cpu_only = false);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -43,6 +45,7 @@ private:
     std::vector<uint8_t> dispatch(uint64_t id, const proto::Request& req, Outcome& out);
 
     uint32_t max_frame_;
+    bool cpu_only_;
     bool hello_ = false;
     bool loaded_ = false;
     Mode mode_ = Mode::None;

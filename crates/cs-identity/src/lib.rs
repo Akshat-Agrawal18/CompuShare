@@ -1,7 +1,8 @@
 //! CompuShare v2 identity and private-swarm membership.
 //!
 //! - [`Keypair`] / [`PublicKey`]: Ed25519 keys for nodes, swarm authorities
-//!   and manifest publishers, persisted as `0600` files that are written
+//!   and manifest publishers, persisted as owner-only files (`0600` on Unix,
+//!   a protected user + `SYSTEM` DACL on Windows) that are written
 //!   atomically and never overwritten.
 //! - [`SwarmAuthority`], [`TrustAnchor`], [`SignedCert`]: membership
 //!   certificates signed by the swarm authority under the
@@ -24,6 +25,8 @@ pub mod invite;
 pub mod keys;
 pub mod psk;
 pub mod swarm;
+#[cfg(windows)]
+mod winacl;
 
 pub use invite::InviteToken;
 pub use keys::{KeyKind, Keypair, PublicKey};
@@ -55,6 +58,19 @@ pub enum IdentityError {
         path: PathBuf,
         /// Its permission bits.
         mode: u32,
+    },
+    /// A secret file's Windows ACL lets someone other than the current
+    /// user, `SYSTEM` or `Administrators` read or change it.
+    #[error(
+        "{} is accessible to {trustee}; secret files must be accessible only by you, SYSTEM and Administrators (fix: icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\" /grant:r SYSTEM:F)",
+        path.display(),
+        path.display()
+    )]
+    InsecureAcl {
+        /// File involved.
+        path: PathBuf,
+        /// Account or group that has access, as a name and/or SID string.
+        trustee: String,
     },
     /// Malformed file or token.
     #[error("format: {0}")]

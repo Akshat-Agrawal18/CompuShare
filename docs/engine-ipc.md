@@ -31,7 +31,9 @@ All integers are little-endian. There is no padding except where stated.
   payload cut short by end of input), 3 if sandbox lockdown fails, 64 for a
   bad command line.
 
-Command line: `cs-engine [--sandbox] [--max-frame BYTES] [--log-level LEVEL]`.
+Command line: `cs-engine [--sandbox] [--cpu-only] [--max-frame BYTES] [--log-level LEVEL]`.
+`--cpu-only` keeps the engine on the CPU even when a GPU backend is built in
+and a device is present.
 Default `--max-frame` is 268435456 (256 MiB). The host may lower it.
 The limit applies to responses too: if a response payload would exceed it,
 the engine replies `ERROR` with `BUDGET` instead. Every response carries the

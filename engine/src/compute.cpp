@@ -17,7 +17,7 @@ std::vector<std::string> available_devices() {
     return out;
 }
 
-Compute::Compute(int n_threads, size_t max_graph_nodes)
+Compute::Compute(int n_threads, size_t max_graph_nodes, bool cpu_only)
     : n_threads_(n_threads), max_nodes_(max_graph_nodes) {
     if (n_threads_ <= 0) {
         const unsigned hc = std::thread::hardware_concurrency();
@@ -28,7 +28,9 @@ Compute::Compute(int n_threads, size_t max_graph_nodes)
     ggml_backend_cpu_set_n_threads(cpu_, n_threads_);
 
     primary_ = cpu_;
-    if (ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+    ggml_backend_dev_t gpu =
+        cpu_only ? nullptr : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (gpu != nullptr) {
         primary_ = ggml_backend_dev_init(gpu, nullptr);
         if (primary_ == nullptr) {
             CS_LOG_WARN("cannot initialise %s, using CPU", ggml_backend_dev_name(gpu));

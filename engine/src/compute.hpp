@@ -1,6 +1,6 @@
 // Backend setup and graph execution. One primary device (the first GPU when
-// one is compiled in and present, else the CPU) plus the CPU as fallback,
-// driven through ggml_backend_sched.
+// one is compiled in and present and `cpu_only` is false, else the CPU) plus
+// the CPU as fallback, driven through ggml_backend_sched.
 #pragma once
 
 #include <cstddef>
@@ -20,7 +20,7 @@ std::vector<std::string> available_devices();
 
 class Compute {
 public:
-    Compute(int n_threads, size_t max_graph_nodes);
+    Compute(int n_threads, size_t max_graph_nodes, bool cpu_only = false);
     ~Compute();
     Compute(const Compute&) = delete;
     Compute& operator=(const Compute&) = delete;

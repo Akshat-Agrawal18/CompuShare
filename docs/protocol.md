@@ -54,6 +54,7 @@ the stream.
 | forward request / response | 64 MiB + 64 (tensor data at most 64 MiB) |
 | chunk request | 1 KiB |
 | chunk response | 4 MiB + 2 KiB |
+| auth request / response | 3 MiB (see section 14) |
 
 ## 3. Shared types
 
@@ -307,3 +308,59 @@ RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
 ```
 
 Property tests with the same invariants run under `cargo test`.
+
+## 14. `/compushare/2/auth`
+
+The membership handshake. It is implemented in `crates/cs-net` (`auth.rs`),
+not in `cs-proto`, and uses the same framing (section 2) with a 3 MiB frame
+limit, which fits a certificate plus a full revocation list.
+
+```
+AuthHello:
+  u8   version                 1
+  SwarmId swarm_id
+  SignedCert cert              the sender's membership certificate (section 10)
+  option<SignedRevocationList> revocations   the newest list the sender holds
+AuthRequest:  AuthHello
+AuthResponse:
+  tag 1   Ok    AuthHello      the responder's own hello
+  tag 255 Error ErrorMsg
+```
+
+In a private swarm, as soon as a connection is established, each side opens
+an auth stream and sends its hello. A receiver accepts a hello only if
+`swarm_id` is its own swarm, the certificate is valid under section 10
+(authority signature, validity window with skew, not revoked by the newest
+list either side holds) and the certificate's `subject` equals the Ed25519
+key behind the remote libp2p peer id. A certificate copied from another
+member therefore fails: the Noise handshake already proved the peer holds the
+key of its peer id.
+
+A peer is *ready* only when both directions succeeded: we verified its hello
+and it answered our request with `Ok`. Until then the node serves none of
+`session`, `forward`, `chunk` or `announce` to it (requests fail with
+`Unauthorized`). A peer that fails is disconnected and blocked for 10
+minutes. A peer that sends `Error` is treated the same way.
+
+Revocation lists spread through the handshake: a receiver that sees a newer
+list signed by its authority adopts and persists it, re-checks every
+connected peer against it and disconnects those it now revokes. Every ready
+peer is also re-checked periodically so that certificates that expire drop
+off.
+
+In public mode no handshake runs. Any peer may use the other protocols,
+subject to the rate and connection limits, and records are accepted on
+their signature alone.
+
+Kademlia runs under a swarm-specific protocol name,
+`/compushare/2/kad/<first 8 bytes of swarm_id in hex>`, so the DHTs of
+different swarms do not merge. The DHT stores only *provider announcements*
+under two keys: BLAKE3 in derive-key mode with context
+`compushare dht-manifest-key v1` over (swarm, manifest), and with context
+`compushare dht-range-key v1` over (swarm, manifest, layer range). The signed
+`ProviderRecord` itself is fetched directly from the provider with an
+`announce` Query, so the DHT never relays signed claims. In a private swarm
+without a pnet key, Kademlia and identify messages can reach a peer before
+its handshake completes. Kademlia routing entries are added only for ready
+peers.
+

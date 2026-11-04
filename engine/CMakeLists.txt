@@ -57,7 +57,12 @@ set(GGML_BACKEND_DL       OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP           OFF CACHE BOOL "" FORCE)
 # GGML_NATIVE / GGML_CUDA / GGML_METAL / GGML_VULKAN / ... pass straight through.
 
+# llama.cpp and ggml are C++17 code. Built as C++20, MSVC makes u8"" literals
+# char8_t and llama-chat.cpp stops compiling (C2280/C2664), so the
+# third-party targets get C++17 and only our own targets below get C++20.
+set(CMAKE_CXX_STANDARD 17)
 add_subdirectory("${CS_LLAMA_CPP_DIR}" third_party/llama.cpp EXCLUDE_FROM_ALL SYSTEM)
+set(CMAKE_CXX_STANDARD 20)
 
 # --- engine core (everything except main) ---------------------------------
 add_library(cs_engine_core STATIC
@@ -75,7 +80,8 @@ configure_file(cmake/build_info.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/cs
 target_include_directories(cs_engine_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 cs_engine_warnings(cs_engine_core)
 if(WIN32)
-    target_link_libraries(cs_engine_core PUBLIC kernel32)
+    # advapi32: token privileges and integrity level (sandbox.cpp).
+    target_link_libraries(cs_engine_core PUBLIC kernel32 advapi32)
 endif()
 
 add_executable(cs-engine src/main.cpp)

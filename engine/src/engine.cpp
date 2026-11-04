@@ -18,7 +18,7 @@ namespace cs {
 using proto::ErrorCode;
 namespace P = proto;
 
-Engine::Engine(uint32_t max_frame) : max_frame_(max_frame) {
+Engine::Engine(uint32_t max_frame, bool cpu_only) : max_frame_(max_frame), cpu_only_(cpu_only) {
     static std::once_flag once;
     std::call_once(once, [] { llama_backend_init(); });
 }
@@ -128,7 +128,7 @@ std::vector<uint8_t> Engine::dispatch(uint64_t id, const P::Request& req, Outcom
         const uint32_t n_local = blocks ? q->layer_end - q->layer_start : 0;
         const size_t nodes =
             blocks ? BlocksModel::graph_nodes_for(n_local) : HeadModel::kGraphNodes;
-        auto compute = std::make_unique<Compute>(static_cast<int>(q->n_threads), nodes);
+        auto compute = std::make_unique<Compute>(static_cast<int>(q->n_threads), nodes, cpu_only_);
         std::unique_ptr<HeadModel> head;
         std::unique_ptr<BlocksModel> bm;
         uint64_t weights = 0;

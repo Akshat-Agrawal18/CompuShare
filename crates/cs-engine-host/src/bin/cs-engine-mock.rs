@@ -118,10 +118,9 @@ fn handle(st: &mut State, req: Request) -> Response {
                 layer_start,
                 layer_end,
             } = p.mode
+                && (layer_start >= layer_end || layer_end > N_LAYER)
             {
-                if layer_start >= layer_end || layer_end > N_LAYER {
-                    return err(EngineErrorCode::BadArg, "bad layer range");
-                }
+                return err(EngineErrorCode::BadArg, "bad layer range");
             }
             st.loaded = Some((p.mode, p.n_ctx_max, p.max_sessions, p.kv_budget_bytes));
             Response::LoadOk(ModelInfo {

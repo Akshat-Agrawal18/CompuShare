@@ -160,8 +160,10 @@ inline cs::proto::SessionId sid(uint8_t tag) {
 // In-process client: encodes frames, runs cs::Engine::handle, decodes.
 class Client {
 public:
-    explicit Client(uint32_t max_frame = cs::proto::kDefaultMaxFrame)
-        : engine_(max_frame) {}
+    // cpu_only defaults to true so tests compare CPU kernels with CPU kernels
+    // on machines that also have a GPU backend (Metal on macOS).
+    explicit Client(uint32_t max_frame = cs::proto::kDefaultMaxFrame, bool cpu_only = true)
+        : engine_(max_frame, cpu_only) {}
 
     Response call(MsgType t, const Payload& p) { return call_raw(static_cast<uint16_t>(t), p.bytes()); }
     Response call(MsgType t) { return call_raw(static_cast<uint16_t>(t), {}); }
