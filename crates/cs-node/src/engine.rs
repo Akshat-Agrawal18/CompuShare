@@ -65,6 +65,11 @@ pub trait BlockEngine: Send + Sync + 'static {
     /// Incremented every time the engine restarts; sessions opened under an
     /// older generation are gone.
     fn generation(&self) -> u64;
+    /// Whether the engine takes hidden states of this dtype. The pipe
+    /// protocol carries f32 and f16, and `cs-engine` accepts both.
+    fn accepts_dtype(&self, dtype: cs_proto::DType) -> bool {
+        matches!(dtype, cs_proto::DType::F32 | cs_proto::DType::F16)
+    }
     /// Open a KV session.
     async fn open_session(&self, id: [u8; 16], n_ctx: u32) -> Result<(), EngineFailure>;
     /// Run the blocks.

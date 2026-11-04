@@ -28,6 +28,7 @@ pub mod swarm;
 #[cfg(windows)]
 mod winacl;
 
+pub use fsutil::create_new_private;
 pub use invite::InviteToken;
 pub use keys::{KeyKind, Keypair, PublicKey};
 pub use psk::PreSharedKey;

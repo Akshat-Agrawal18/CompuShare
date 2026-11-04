@@ -13,7 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use cs_identity::{KeyKind, Keypair};
-use cs_node::chat::ChatMessage;
+use cs_node::chat::{ChatMessage, PromptPart};
 use cs_node::pipeline::{GenEvent, GenerateParams, describe_route};
 use cs_node::sampling::SamplingParams;
 use tokio::sync::{Semaphore, mpsc};
@@ -208,7 +208,8 @@ pub enum SwarmCmd {
     /// Issue an invite for a node key.
     Invite {
         /// The member's node key (base64) or peer id.
-        #[arg(long)]
+        // Base64url keys may start with '-'.
+        #[arg(long, allow_hyphen_values = true)]
         key: String,
         /// admin, provider or consumer.
         #[arg(long, default_value = "consumer")]
@@ -223,6 +224,7 @@ pub enum SwarmCmd {
     /// Join a swarm with an invite.
     Join {
         /// The invite text.
+        #[arg(allow_hyphen_values = true)]
         invite: String,
     },
     /// Revoke certificates by serial or member key.
@@ -231,7 +233,7 @@ pub enum SwarmCmd {
         #[arg(long)]
         serial: Vec<u64>,
         /// Member key; repeatable.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         key: Vec<String>,
     },
     /// Show membership.
@@ -284,6 +286,7 @@ pub enum ModelsCmd {
         /// Local name.
         name: String,
         /// Public key (base64).
+        #[arg(allow_hyphen_values = true)]
         key: String,
     },
 }
@@ -497,14 +500,14 @@ async fn chat(
             }
         };
         let (text, mut stop, special) = if raw {
-            (user.clone(), Vec::new(), false)
+            (vec![PromptPart::plain(user.clone())], Vec::new(), false)
         } else {
             history.push(ChatMessage {
                 role: "user".into(),
                 content: user.clone(),
             });
             (
-                c.template.render(&history),
+                c.template.render_parts(&history),
                 c.template.stops(),
                 c.template.uses_special_tokens(),
             )
@@ -528,13 +531,15 @@ async fn chat(
             }
             out
         });
-        let res = c.pipeline.generate_text(&text, &params, tx).await;
+        let res = c.pipeline.generate_parts(&text, &params, tx).await;
         let reply = printer.await.unwrap_or_default();
         println!();
         let _ = c.stats.save();
         match res {
             Ok(sum) => {
                 if verbose {
+                    let ids: Vec<String> = sum.completion_ids.iter().map(i32::to_string).collect();
+                    eprintln!("[tokens: {}]", ids.join(" "));
                     eprintln!(
                         "[{} prompt + {} new tokens, {:?}, route {}, failovers {}, audits {} ({} mismatched)]",
                         sum.prompt_tokens,

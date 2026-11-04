@@ -26,6 +26,7 @@ pub mod auth;
 mod behaviour;
 pub mod codec;
 pub mod config;
+mod gate;
 pub mod keys;
 pub mod ratelimit;
 pub mod records;

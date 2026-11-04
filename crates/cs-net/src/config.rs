@@ -43,6 +43,9 @@ pub struct NetLimits {
     pub max_pending_outgoing: u32,
     /// Inbound requests handled concurrently across all peers.
     pub max_inbound_in_flight: usize,
+    /// Connections from peers whose certificate is not verified yet
+    /// (private swarm). Beyond this, new unverified connections are closed.
+    pub max_unverified_connections: usize,
     /// Per-peer request rates.
     pub rates: RateLimits,
 }
@@ -58,6 +61,8 @@ pub struct RateLimits {
     pub forward: Rate,
     /// `/compushare/2/chunk`.
     pub chunk: Rate,
+    /// Bytes of model data served to one peer over `/compushare/2/chunk`.
+    pub chunk_bytes: Rate,
     /// `/compushare/2/announce`.
     pub announce: Rate,
 }
@@ -69,6 +74,8 @@ impl Default for RateLimits {
             session: Rate::new(5.0, 20.0),
             forward: Rate::new(200.0, 400.0),
             chunk: Rate::new(200.0, 400.0),
+            // 64 MiB/s with a 256 MiB burst per peer.
+            chunk_bytes: Rate::new(64.0 * 1024.0 * 1024.0, 256.0 * 1024.0 * 1024.0),
             announce: Rate::new(2.0, 10.0),
         }
     }
@@ -82,6 +89,7 @@ impl Default for NetLimits {
             max_pending_incoming: 64,
             max_pending_outgoing: 64,
             max_inbound_in_flight: 256,
+            max_unverified_connections: 64,
             rates: RateLimits::default(),
         }
     }

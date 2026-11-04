@@ -79,6 +79,40 @@ jobs:
       - name: Test
         run: ctest --test-dir engine/build -C Release --output-on-failure
 
+  e2e-real-engine:
+    # Private swarm of real sandboxed engines: two providers splitting the
+    # layers, a consumer, a mid-generation failover, and output checked
+    # against a single-process run and tools/reference.py.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r tools/requirements.txt
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: engine/scripts/fetch-deps.sh
+      - name: Build engine
+        run: cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release && cmake --build engine/build --target cs-engine -j 4
+      - name: Generate tiny models
+        run: python3 tools/gen_tiny_model.py --out-dir build/models --only tiny-f32 tiny-q8_0
+      - name: Real-engine e2e (F32, with NumPy reference)
+        env:
+          CS_ENGINE_BIN: ${{ github.workspace }}/engine/build/cs-engine
+          CS_TEST_MODEL: ${{ github.workspace }}/build/models/tiny-f32.gguf
+          CS_TEST_REQUIRE_NUMPY: "1"
+        run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture
+      - name: Real-engine e2e (Q8_0)
+        env:
+          CS_ENGINE_BIN: ${{ github.workspace }}/engine/build/cs-engine
+          CS_TEST_MODEL: ${{ github.workspace }}/build/models/tiny-q8_0.gguf
+        run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture
+
   engine-sanitizers:
     runs-on: ubuntu-24.04
     steps:

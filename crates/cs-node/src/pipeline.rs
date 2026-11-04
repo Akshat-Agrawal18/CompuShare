@@ -151,6 +151,8 @@ pub struct GenSummary {
     pub prompt_tokens: u32,
     /// Generated tokens.
     pub completion_tokens: u32,
+    /// Generated token ids (end-of-sequence excluded).
+    pub completion_ids: Vec<i32>,
     /// Why it ended.
     pub finish: FinishReason,
     /// Hops replaced.
@@ -320,6 +322,32 @@ impl Pipeline {
         self.generate(ids, params, tx).await
     }
 
+    /// Tokenize a rendered chat prompt part by part and generate. Only
+    /// `special` parts may contain control tokens, and only when
+    /// `params.parse_special` is set; message text is always plain.
+    pub async fn generate_parts(
+        &self,
+        parts: &[crate::chat::PromptPart],
+        params: &GenerateParams,
+        tx: mpsc::Sender<GenEvent>,
+    ) -> Result<GenSummary, PipelineError> {
+        let mut ids = Vec::new();
+        let mut first = true;
+        for p in parts.iter().filter(|p| !p.text.is_empty()) {
+            ids.extend(
+                self.head
+                    .tokenize(
+                        &p.text,
+                        params.add_bos && first,
+                        params.parse_special && p.special,
+                    )
+                    .await?,
+            );
+            first = false;
+        }
+        self.generate(ids, params, tx).await
+    }
+
     /// Generate from prompt token ids, streaming text to `tx`.
     pub async fn generate(
         &self,
@@ -448,6 +476,7 @@ impl Run<'_> {
         Ok(GenSummary {
             prompt_tokens,
             completion_tokens: completion,
+            completion_ids: tokens[prompt_tokens as usize..].to_vec(),
             finish,
             failovers: self.failovers,
             audits: self.audits,
@@ -685,11 +714,18 @@ impl Run<'_> {
                     hop.step += 1;
                     hop.history.retain(|(p, _)| *p < pos);
                     hop.history.push((pos, x.clone()));
-                    if self.p.cfg.audit_rate > 0.0
-                        && self.rng.next_f64() < self.p.cfg.audit_rate
-                        && let Some(better) = self.audit(i, pos, &out).await
-                    {
-                        return Ok(better);
+                    if self.p.cfg.audit_rate > 0.0 && self.rng.next_f64() < self.p.cfg.audit_rate {
+                        match self.audit(i, pos, &out).await {
+                            None => {}
+                            Some(AuditOutcome::Replace(better)) => return Ok(better),
+                            Some(AuditOutcome::Redo) => {
+                                // Neither side could be shown wrong: both are
+                                // out of this run; recompute on someone else.
+                                self.charge_failover("unresolved audit mismatch")?;
+                                self.failover(i).await?;
+                                continue;
+                            }
+                        }
                     }
                     return Ok(out);
                 }
@@ -782,8 +818,8 @@ impl Run<'_> {
     }
 
     /// Recompute the step just done on hop `i` with another provider.
-    /// Returns a replacement output if the primary lost the audit.
-    async fn audit(&mut self, i: usize, pos: u32, primary_out: &Tensor) -> Option<Tensor> {
+    /// Returns `None` when the audit passed or was inconclusive.
+    async fn audit(&mut self, i: usize, pos: u32, primary_out: &Tensor) -> Option<AuditOutcome> {
         let primary = self.hops[i].info.clone();
         if self.auditors[i].as_ref().is_some_and(|a| {
             self.exclude.contains(&a.info.peer_id) || self.p.stats.is_distrusted(&a.info.peer_id)
@@ -836,35 +872,114 @@ impl Run<'_> {
         }
         let out_a = out_a?;
         self.audits += 1;
+        let tol = self.p.cfg.audit_tolerance;
         let d = rel_diff(primary_out, &out_a);
-        if d <= self.p.cfg.audit_tolerance {
+        if d <= tol {
             self.p.stats.audit_passed(&primary.peer_id);
             self.p.stats.audit_passed(&a.info.peer_id);
             self.auditors[i] = Some(a);
             return None;
         }
         self.mismatches += 1;
-        self.p.stats.audit_mismatch(&primary.peer_id);
-        self.p.stats.audit_mismatch(&a.info.peer_id);
-        let tp = self.p.stats.get(&primary.peer_id).trust();
-        let ta = self.p.stats.get(&a.info.peer_id).trust();
         tracing::warn!(primary = %primary.peer_id, auditor = %a.info.peer_id, diff = d, "audit mismatch");
-        if ta > tp {
-            // The primary loses: the auditor is in sync and takes over.
-            self.p.stats.distrust(&primary.peer_id);
-            self.exclude.insert(primary.peer_id);
-            let hop = &mut self.hops[i];
-            hop.info = a.info;
-            hop.session = a.session;
-            hop.step = a.step;
-            Some(out_a)
-        } else {
-            self.p.stats.distrust(&a.info.peer_id);
-            self.exclude.insert(a.info.peer_id);
-            self.close_session(a.info.peer_id, a.session).await;
-            None
+        // One disagreement does not say who is wrong. Ask a third provider
+        // when there is one; a loser only ever loses this run, and is
+        // distrusted for good only after repeated confirmed losses.
+        if let Some(t) = self.tiebreak(i, pos, &primary, &a.info).await {
+            let primary_ok = rel_diff(&t, primary_out) <= tol;
+            let auditor_ok = rel_diff(&t, &out_a) <= tol;
+            match (primary_ok, auditor_ok) {
+                (true, false) => {
+                    tracing::warn!(auditor = %a.info.peer_id, "tiebreak: auditor was wrong");
+                    self.p.stats.audit_passed(&primary.peer_id);
+                    self.p.stats.audit_lost(&a.info.peer_id);
+                    self.exclude.insert(a.info.peer_id);
+                    self.close_session(a.info.peer_id, a.session).await;
+                    return None;
+                }
+                (false, true) => {
+                    tracing::warn!(primary = %primary.peer_id, "tiebreak: primary was wrong");
+                    self.p.stats.audit_lost(&primary.peer_id);
+                    self.p.stats.audit_passed(&a.info.peer_id);
+                    self.exclude.insert(primary.peer_id);
+                    // The auditor is in sync and takes over the hop.
+                    let hop = &mut self.hops[i];
+                    hop.info = a.info;
+                    hop.session = a.session;
+                    hop.step = a.step;
+                    return Some(AuditOutcome::Replace(out_a));
+                }
+                _ => {}
+            }
         }
+        // Unresolved: both leave this run, with a strike that is not saved.
+        self.p.stats.strike(&primary.peer_id);
+        self.p.stats.strike(&a.info.peer_id);
+        self.exclude.insert(primary.peer_id);
+        self.exclude.insert(a.info.peer_id);
+        self.close_session(a.info.peer_id, a.session).await;
+        Some(AuditOutcome::Redo)
     }
+
+    /// Run hop `i`'s inputs up to `pos` on a provider that is neither the
+    /// primary nor the auditor and return its output for `pos`.
+    async fn tiebreak(
+        &mut self,
+        i: usize,
+        pos: u32,
+        primary: &RecordInfo,
+        auditor: &RecordInfo,
+    ) -> Option<Tensor> {
+        let mut ex = self.exclude.clone();
+        ex.insert(auditor.peer_id);
+        let req = RouteRequest {
+            manifest_id: self.p.cfg.manifest_id,
+            n_layer: self.n_layer,
+            n_ctx: self.n_ctx,
+            exclude: &ex,
+        };
+        let rep = route::replacement(
+            &self.records,
+            primary,
+            &req,
+            &self.p.stats,
+            &self.p.cfg.route,
+        )?;
+        let session = self.open_session(&rep).await.ok()?;
+        let history = self.hops[i].history.clone();
+        let mut out = None;
+        for (step, (p, t)) in (0u64..).zip(history) {
+            let req = ForwardRequest {
+                session_id: session,
+                step,
+                pos: p,
+                tensor: t,
+            };
+            match self.call(rep.peer_id, req).await {
+                Ok((o, ms)) => {
+                    self.p.stats.success(&rep.peer_id, ms);
+                    if p == pos {
+                        out = Some(o);
+                    }
+                }
+                Err(why) => {
+                    tracing::info!(peer = %rep.peer_id, %why, "tiebreak provider failed");
+                    self.p.stats.failure(&rep.peer_id);
+                    break;
+                }
+            }
+        }
+        self.close_session(rep.peer_id, session).await;
+        out
+    }
+}
+
+/// What an audit decided, when it decided anything.
+enum AuditOutcome {
+    /// The primary was wrong; use this output (the auditor took over).
+    Replace(Tensor),
+    /// Unresolved mismatch: both sides were excluded; redo the step.
+    Redo,
 }
 
 /// Layers of a route, for display.

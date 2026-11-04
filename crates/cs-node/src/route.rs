@@ -1,8 +1,10 @@
 //! Route planning: a chain of providers whose ranges tile `0..n_layer`.
 //!
 //! The planner runs a beam search over layer boundaries. A hop's cost is its
-//! expected step latency from this node's own measurements (or a default
-//! derived from the advertised throughput for unknown peers) plus a fixed
+//! expected step latency from this node's own measurements (or, for unknown
+//! peers, a default derived from the advertised throughput but never below
+//! the median measured latency, so a throughput claim alone cannot win a
+//! route) plus a fixed
 //! per-hop overhead; reusing a network prefix already in the chain costs
 //! extra, so chains spread across networks when they can. Distrusted and
 //! excluded peers are never used.
@@ -55,13 +57,39 @@ pub struct RouteRequest<'a> {
     pub exclude: &'a HashSet<PeerId>,
 }
 
-/// Cost of one hop.
-pub fn hop_cost(r: &RecordInfo, stats: &LocalStats, cfg: &RouteConfig) -> f64 {
-    let default = if r.record.throughput_tps > 0.0 {
+/// Least latency assumed for a peer this node has not measured: the median
+/// of the measured peers among `records`, or `default_latency_ms` when none
+/// was measured yet. Advertised throughput is a claim, so it can make an
+/// unknown peer look slower than this, never faster; otherwise a fresh
+/// identity claiming the maximum would win every route.
+pub fn unknown_floor_ms(records: &[RecordInfo], stats: &LocalStats, cfg: &RouteConfig) -> f64 {
+    let mut seen = HashSet::new();
+    let mut v: Vec<f64> = records
+        .iter()
+        .filter(|r| seen.insert(r.peer_id))
+        .filter_map(|r| stats.get(&r.peer_id).latency_ewma_ms)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .collect();
+    if v.is_empty() {
+        return cfg.default_latency_ms;
+    }
+    v.sort_by(f64::total_cmp);
+    let m = v.len() / 2;
+    if v.len() % 2 == 1 {
+        v[m]
+    } else {
+        (v[m - 1] + v[m]) / 2.0
+    }
+}
+
+/// Cost of one hop. `unknown_floor` comes from [`unknown_floor_ms`].
+pub fn hop_cost(r: &RecordInfo, stats: &LocalStats, cfg: &RouteConfig, unknown_floor: f64) -> f64 {
+    let claimed = if r.record.throughput_tps > 0.0 {
         (1000.0 / f64::from(r.record.throughput_tps)).min(10_000.0)
     } else {
         cfg.default_latency_ms
     };
+    let default = claimed.max(unknown_floor);
     let mut c = stats.get(&r.peer_id).expected_ms(default) + cfg.hop_overhead_ms;
     if r.record.free_sessions == 0 {
         c += cfg.full_penalty_ms;
@@ -97,11 +125,12 @@ pub fn plan(
     if n == 0 {
         return None;
     }
+    let floor = unknown_floor_ms(records, stats, cfg);
     let cand: Vec<(usize, f64)> = records
         .iter()
         .enumerate()
         .filter(|(_, r)| usable(r, req, stats))
-        .map(|(i, r)| (i, hop_cost(r, stats, cfg)))
+        .map(|(i, r)| (i, hop_cost(r, stats, cfg, floor)))
         .collect();
     let mut beams: Vec<Vec<Partial>> = vec![Vec::new(); n + 1];
     beams[0].push(Partial {
@@ -157,6 +186,7 @@ pub fn replacement(
     stats: &LocalStats,
     cfg: &RouteConfig,
 ) -> Option<RecordInfo> {
+    let floor = unknown_floor_ms(records, stats, cfg);
     records
         .iter()
         .filter(|r| {
@@ -164,7 +194,7 @@ pub fn replacement(
                 && r.peer_id != hop.peer_id
                 && usable(r, req, stats)
         })
-        .min_by(|a, b| hop_cost(a, stats, cfg).total_cmp(&hop_cost(b, stats, cfg)))
+        .min_by(|a, b| hop_cost(a, stats, cfg, floor).total_cmp(&hop_cost(b, stats, cfg, floor)))
         .cloned()
 }
 
@@ -219,9 +249,11 @@ mod tests {
             ranges(&plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap()),
             vec![(0, 8)]
         );
-        // The whole-model provider turns out slow.
+        // The whole-model provider turns out slow; the others were fast.
         for _ in 0..5 {
             s.success(&recs[2].peer_id, 2000.0);
+            s.success(&recs[0].peer_id, 50.0);
+            s.success(&recs[1].peer_id, 50.0);
         }
         assert_eq!(
             ranges(&plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap()),
@@ -256,6 +288,32 @@ mod tests {
         let recs = vec![info(0, 4, "a"), info(4, 8, "a"), info(4, 8, "b")];
         let p = plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap();
         assert_eq!(p[1].ip_prefix.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn claimed_throughput_cannot_beat_measured_peers() {
+        let ex = HashSet::new();
+        let s = LocalStats::in_memory();
+        let cfg = RouteConfig::default();
+        let mut recs = vec![info(0, 8, "a"), info(0, 8, "b"), info(0, 8, "c")];
+        // A fresh identity claims the maximum throughput.
+        recs[2].record.throughput_tps = 1e7;
+        // Nothing measured yet: the claim is clamped to the fixed floor.
+        let floor = unknown_floor_ms(&recs, &s, &cfg);
+        assert_eq!(floor, cfg.default_latency_ms);
+        assert!(hop_cost(&recs[2], &s, &cfg, floor) >= cfg.default_latency_ms);
+        // Two peers measured at 80 ms and 120 ms: the unknown one costs at
+        // least their median and loses to the faster measured peer.
+        for _ in 0..5 {
+            s.success(&recs[0].peer_id, 80.0);
+            s.success(&recs[1].peer_id, 120.0);
+        }
+        let floor = unknown_floor_ms(&recs, &s, &cfg);
+        assert!((floor - 100.0).abs() < 1e-6);
+        let p = plan(&recs, &req(&ex), &s, &cfg).unwrap();
+        assert_eq!(p[0].peer_id, recs[0].peer_id);
+        let r = replacement(&recs, &recs[1], &req(&ex), &s, &cfg).unwrap();
+        assert_eq!(r.peer_id, recs[0].peer_id);
     }
 
     #[test]

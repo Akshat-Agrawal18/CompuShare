@@ -22,6 +22,7 @@ use crate::NetError;
 use crate::auth::{self, AuthRequest, AuthResponse};
 use crate::codec::FramedCodec;
 use crate::config::{NetConfig, SwarmMode};
+use crate::gate::Gated;
 use crate::records::public_swarm_id;
 
 /// Identify protocol version string.
@@ -39,17 +40,26 @@ pub(crate) struct Behaviour {
     pub blocked: allow_block_list::Behaviour<allow_block_list::BlockedPeers>,
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
-    pub kad: kad::Behaviour<MemoryStore>,
+    pub kad: Gated<kad::Behaviour<MemoryStore>>,
     pub relay_client: relay::client::Behaviour,
     pub relay_server: Toggle<relay::Behaviour>,
     pub dcutr: dcutr::Behaviour,
     pub autonat: autonat::Behaviour,
+    // Gated: in a private swarm these refuse inbound streams from a peer
+    // until its certificate was verified (see `gate.rs`). They come before
+    // `auth` so that a gate opened while handling an auth request is
+    // delivered before the auth response is.
+    pub session: Gated<Rr<SessionRequest, SessionResponse>>,
+    pub forward: Gated<Rr<ForwardRequest, ForwardResponse>>,
+    pub chunk: Gated<Rr<ChunkRequest, ChunkResponse>>,
+    pub announce: Gated<Rr<AnnounceRequest, AnnounceResponse>>,
     pub auth: Rr<AuthRequest, AuthResponse>,
-    pub session: Rr<SessionRequest, SessionResponse>,
-    pub forward: Rr<ForwardRequest, ForwardResponse>,
-    pub chunk: Rr<ChunkRequest, ChunkResponse>,
-    pub announce: Rr<AnnounceRequest, AnnounceResponse>,
 }
+
+/// Inbound auth streams per connection. One is enough for the handshake;
+/// the cap bounds what an unauthenticated peer can make us buffer
+/// (`MAX_AUTH_FRAME` each).
+const AUTH_STREAMS: usize = 2;
 
 fn rr_behaviour<Req, Resp>(proto: &'static str, timeout: Duration, streams: usize) -> Rr<Req, Resp>
 where
@@ -123,6 +133,7 @@ impl Behaviour {
             None => None,
         });
 
+        let open = matches!(cfg.mode, SwarmMode::Public);
         let relay_server = Toggle::from(
             cfg.relay_server
                 .then(|| relay::Behaviour::new(peer_id, relay::Config::default())),
@@ -133,16 +144,25 @@ impl Behaviour {
             blocked: allow_block_list::Behaviour::default(),
             identify,
             ping: ping::Behaviour::new(ping::Config::new()),
-            kad,
+            kad: Gated::new(kad, open),
             relay_client,
             relay_server,
             dcutr: dcutr::Behaviour::new(peer_id),
             autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
-            auth: rr_behaviour(auth::PROTOCOL, t.auth, 16),
-            session: rr_behaviour(cs_proto::session::PROTOCOL, t.session, 64),
-            forward: rr_behaviour(cs_proto::forward::PROTOCOL, t.forward, 256),
-            chunk: rr_behaviour(cs_proto::chunk::PROTOCOL, t.chunk, 64),
-            announce: rr_behaviour(cs_proto::announce::PROTOCOL, t.announce, 32),
+            session: Gated::new(
+                rr_behaviour(cs_proto::session::PROTOCOL, t.session, 64),
+                open,
+            ),
+            forward: Gated::new(
+                rr_behaviour(cs_proto::forward::PROTOCOL, t.forward, 256),
+                open,
+            ),
+            chunk: Gated::new(rr_behaviour(cs_proto::chunk::PROTOCOL, t.chunk, 64), open),
+            announce: Gated::new(
+                rr_behaviour(cs_proto::announce::PROTOCOL, t.announce, 32),
+                open,
+            ),
+            auth: rr_behaviour(auth::PROTOCOL, t.auth, AUTH_STREAMS),
         })
     }
 }

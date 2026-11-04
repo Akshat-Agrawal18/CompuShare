@@ -23,6 +23,9 @@ use crate::keys::key_from_peer_id;
 pub const RECORD_SKEW_SECS: u64 = 120;
 /// Most records kept in a book.
 pub const MAX_BOOK_RECORDS: usize = 16_384;
+/// Most records kept per provider key. A provider serves a few ranges of a
+/// few models; this stops one peer from filling the book.
+pub const MAX_RECORDS_PER_PEER: usize = 64;
 
 /// The swarm id used by the public network.
 pub fn public_swarm_id() -> SwarmId {
@@ -121,6 +124,10 @@ impl RecordBook {
             if old.record_unverified().seq >= r.seq {
                 return Ok(false);
             }
+        } else if let Some(victim) = self.full_peer_victim(&r.peer) {
+            // This peer is at its cap: its record that expires first makes
+            // room, never another peer's.
+            self.records.remove(&victim);
         } else if self.records.len() >= MAX_BOOK_RECORDS {
             self.prune(now);
             if self.records.len() >= MAX_BOOK_RECORDS {
@@ -129,6 +136,21 @@ impl RecordBook {
         }
         self.records.insert(k, (rec, *from));
         Ok(true)
+    }
+
+    /// When `peer` holds [`MAX_RECORDS_PER_PEER`] records, the key of the
+    /// one that expires first.
+    fn full_peer_victim(&self, peer: &PeerKey) -> Option<BookKey> {
+        let mine: Vec<(&BookKey, u64)> = self
+            .records
+            .iter()
+            .filter(|(k, _)| k.0 == *peer)
+            .map(|(k, (r, _))| (k, r.record_unverified().expires_at))
+            .collect();
+        if mine.len() < MAX_RECORDS_PER_PEER {
+            return None;
+        }
+        mine.into_iter().min_by_key(|(_, e)| *e).map(|(k, _)| *k)
     }
 
     /// Drop expired records.
@@ -240,6 +262,37 @@ mod tests {
             b.insert(rec(&k, s, 1, 1000), &pid(&k), 5000),
             Err(RecordError::Expired)
         );
+    }
+
+    #[test]
+    fn one_peer_cannot_fill_the_book() {
+        let k = cs_identity::Keypair::from_seed(&[4; 32]);
+        let other = cs_identity::Keypair::from_seed(&[6; 32]);
+        let s = public_swarm_id();
+        let mut b = RecordBook::new(s);
+        let rec_for = |k: &cs_identity::Keypair, m: u8, issued: u64| {
+            let r = ProviderRecord {
+                manifest_id: ManifestId([m; 32]),
+                ..rec(k, s, 1, issued).record_unverified().clone()
+            };
+            SignedProviderRecord::sign(r, k.signing_key()).unwrap()
+        };
+        for m in 0..200u8 {
+            assert!(
+                b.insert(rec_for(&k, m, 900 + u64::from(m)), &pid(&k), 1050)
+                    .unwrap()
+            );
+        }
+        assert_eq!(b.len(), MAX_RECORDS_PER_PEER);
+        // The newest ones were kept.
+        assert!(!b.records(Some(&ManifestId([199; 32])), 1050).is_empty());
+        assert!(b.records(Some(&ManifestId([0; 32])), 1050).is_empty());
+        // Another peer is unaffected.
+        assert!(
+            b.insert(rec_for(&other, 0, 1000), &pid(&other), 1050)
+                .unwrap()
+        );
+        assert_eq!(b.len(), MAX_RECORDS_PER_PEER + 1);
     }
 
     #[test]

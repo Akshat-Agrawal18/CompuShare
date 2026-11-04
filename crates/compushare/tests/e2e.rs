@@ -10,15 +10,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use cs_models::gguf::{GgmlType, GgufBuilder, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const BIN: &str = env!("CARGO_BIN_EXE_compushare");
+mod common;
+
+use common::{BIN, Daemon, LOCAL, Node, field};
 const EXPECTED: &str = "IQYai";
 
 fn mock_engine() -> PathBuf {
@@ -82,150 +82,6 @@ fn tiny_gguf(path: &Path) {
     std::fs::write(path, bytes).unwrap();
 }
 
-struct Node {
-    home: tempfile::TempDir,
-}
-
-impl Node {
-    fn new() -> Self {
-        let n = Self {
-            home: tempfile::tempdir().unwrap(),
-        };
-        let out = n.run_ok(&["init"]);
-        assert!(out.contains("Node key:"), "{out}");
-        n
-    }
-
-    fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(BIN);
-        c.arg("--home")
-            .arg(self.home.path())
-            .args(args)
-            .env("CS_ENGINE_BIN", mock_engine())
-            .env("RUST_LOG", "info,libp2p=warn")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        c
-    }
-
-    /// Run to completion with a timeout; returns (success, stdout, stderr).
-    async fn run(&self, args: &[&str], timeout: Duration) -> (bool, String, String) {
-        let out = tokio::time::timeout(timeout, self.cmd(args).output())
-            .await
-            .unwrap_or_else(|_| panic!("compushare {args:?} timed out"))
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    }
-
-    fn run_ok(&self, args: &[&str]) -> String {
-        let out = std::process::Command::new(BIN)
-            .arg("--home")
-            .arg(self.home.path())
-            .args(args)
-            .env("CS_ENGINE_BIN", mock_engine())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let (so, se) = (
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
-        assert!(
-            out.status.success(),
-            "compushare {args:?} failed:\n{so}\n{se}"
-        );
-        so.into_owned()
-    }
-
-    fn node_key(&self) -> String {
-        let s = self.run_ok(&["status"]);
-        field(&s, "Node key:")
-    }
-
-    fn spawn(&self, args: &[&str]) -> Daemon {
-        let mut child = self
-            .cmd(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let log = Arc::new(Mutex::new(String::new()));
-        for pipe in [
-            Box::new(child.stdout.take().unwrap()) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-            Box::new(child.stderr.take().unwrap()),
-        ] {
-            let log = log.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(pipe).lines();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    let mut g = log.lock().unwrap();
-                    g.push_str(&l);
-                    g.push('\n');
-                }
-            });
-        }
-        Daemon {
-            child,
-            log,
-            home: self.home.path().to_path_buf(),
-        }
-    }
-}
-
-fn field(s: &str, name: &str) -> String {
-    s.lines()
-        .find_map(|l| l.strip_prefix(name))
-        .unwrap_or_else(|| panic!("no {name:?} in:\n{s}"))
-        .trim()
-        .to_owned()
-}
-
-struct Daemon {
-    child: Child,
-    log: Arc<Mutex<String>>,
-    home: PathBuf,
-}
-
-impl Daemon {
-    fn log(&self) -> String {
-        self.log.lock().unwrap().clone()
-    }
-
-    async fn wait_for(&mut self, needle: &str, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while !self.log().contains(needle) {
-            if let Ok(Some(st)) = self.child.try_wait() {
-                panic!("process exited ({st}) before {needle:?}:\n{}", self.log());
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for {needle:?}:\n{}",
-                self.log()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn addr(&mut self) -> String {
-        let f = self.home.join("data").join("run").join("addrs");
-        for _ in 0..200 {
-            if let Ok(s) = std::fs::read_to_string(&f)
-                && let Some(l) = s.lines().find(|l| l.contains("/tcp/"))
-            {
-                return l.to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("no address file:\n{}", self.log());
-    }
-}
-
-const LOCAL: &str = "/ip4/127.0.0.1/tcp/0";
-
 /// Admin + publisher, a second provider, a consumer and an outsider.
 struct Swarm {
     dir: tempfile::TempDir,
@@ -244,7 +100,7 @@ impl Swarm {
         let gguf = dir.path().join("tiny.gguf");
         tiny_gguf(&gguf);
         let gguf = gguf.to_string_lossy().into_owned();
-        let admin = Node::new();
+        let admin = Node::new(&mock_engine());
         admin.run_ok(&["swarm", "create", "--name", "e2e"]);
         admin.run_ok(&["models", "add", &gguf, "--name", "tiny"]);
         let signed = admin.run_ok(&[
@@ -263,8 +119,8 @@ impl Swarm {
             .unwrap()
             .trim_end_matches('.')
             .to_owned();
-        let provider = Node::new();
-        let consumer = Node::new();
+        let provider = Node::new(&mock_engine());
+        let consumer = Node::new(&mock_engine());
         for (n, role) in [(&provider, "provider"), (&consumer, "consumer")] {
             let inv = admin.run_ok(&["swarm", "invite", "--key", &n.node_key(), "--role", role]);
             n.run_ok(&["swarm", "join", inv.trim()]);
@@ -341,7 +197,7 @@ async fn private_swarm_chat_round_trip_and_outsider_rejected() {
 
     // Outsider: a node from a different swarm is refused by the members and
     // gets nothing (no peers, so no model data and no route).
-    let outsider = Node::new();
+    let outsider = Node::new(&mock_engine());
     outsider.run_ok(&["swarm", "create", "--name", "other"]);
     let pubkey = s.admin.run_ok(&[
         "models",
@@ -387,7 +243,7 @@ async fn private_swarm_chat_round_trip_and_outsider_rejected() {
     let outsider_peer = field(&outsider.run_ok(&["status"]), "Peer id:");
     assert!(
         a.log().contains("peer rejected") && a.log().contains(&outsider_peer),
-        "admin did not log the rejection of {outsider_peer}:\n{}",
+        "admin did not log the rejection of {outsider_peer}:\n{}\noutsider:\n{err}",
         a.log()
     );
     drop((a, b));
@@ -492,93 +348,4 @@ async fn openai_api_through_the_swarm() {
     .await;
     assert_eq!(code, 400);
     drop((a, b, api));
-}
-
-/// Real engine and model: set `CS_ENGINE_BIN` to a built `cs-engine` and
-/// `CS_TEST_MODEL` to a small GGUF, then run with `--ignored`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs CS_ENGINE_BIN and CS_TEST_MODEL"]
-async fn real_engine_round_trip() {
-    let (Ok(engine), Ok(model)) = (
-        std::env::var("CS_ENGINE_BIN"),
-        std::env::var("CS_TEST_MODEL"),
-    ) else {
-        eprintln!("skipping: CS_ENGINE_BIN and CS_TEST_MODEL are not set");
-        return;
-    };
-    let run_ok = |home: &Path, args: &[&str]| {
-        let out = std::process::Command::new(BIN)
-            .arg("--home")
-            .arg(home)
-            .args(args)
-            .env("CS_ENGINE_BIN", &engine)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let admin = tempfile::tempdir().unwrap();
-    let user = tempfile::tempdir().unwrap();
-    run_ok(admin.path(), &["init"]);
-    run_ok(user.path(), &["init"]);
-    run_ok(admin.path(), &["swarm", "create", "--name", "real"]);
-    run_ok(
-        admin.path(),
-        &["models", "add", &model, "--name", "test-model"],
-    );
-    let key = field(&run_ok(user.path(), &["status"]), "Node key:");
-    let inv = run_ok(admin.path(), &["swarm", "invite", "--key", &key]);
-    run_ok(user.path(), &["swarm", "join", inv.trim()]);
-    run_ok(
-        user.path(),
-        &["models", "add", &model, "--name", "test-model"],
-    );
-    let mut p = Command::new(BIN)
-        .arg("--home")
-        .arg(admin.path())
-        .args(["provide", "--listen", LOCAL])
-        .env("CS_ENGINE_BIN", &engine)
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(p.stdout.take().unwrap()).lines();
-    while let Some(l) = lines.next_line().await.unwrap() {
-        if l.contains("Provider ready") {
-            break;
-        }
-    }
-    let boot = std::fs::read_to_string(admin.path().join("data/run/addrs")).unwrap();
-    let boot = boot.lines().next().unwrap().to_owned();
-    let out = Command::new(BIN)
-        .arg("--home")
-        .arg(user.path())
-        .args([
-            "chat",
-            "--prompt",
-            "The capital of France is",
-            "--raw",
-            "--temperature",
-            "0",
-            "--max-tokens",
-            "8",
-        ])
-        .args(["--listen", LOCAL, "--bootstrap", &boot])
-        .env("CS_ENGINE_BIN", &engine)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(!text.trim().is_empty());
-    eprintln!("real engine output: {text}");
-    let _ = p.kill().await;
 }

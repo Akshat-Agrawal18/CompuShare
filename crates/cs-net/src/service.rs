@@ -110,6 +110,8 @@ enum Proto {
     Session,
     Forward,
     Chunk,
+    /// Bytes served over `/compushare/2/chunk`.
+    ChunkBytes,
     Announce,
 }
 
@@ -842,6 +844,10 @@ impl State {
             self.reject(p, why);
         }
         for p in to_drop {
+            // The grace period is over: both handshake directions have had
+            // time to deliver their verdicts. Block (which also closes every
+            // connection) until `blocked_until` expires.
+            self.block_now(p);
             let _ = self.swarm.disconnect_peer_id(p);
         }
         let expired: Vec<PeerId> = self
@@ -896,6 +902,12 @@ impl State {
             return;
         };
         s.verified = Some(m.clone());
+        // Before the auth response goes out: the peer may use the gated
+        // protocols as soon as it has our `Ok`.
+        self.open_gates(peer);
+        let Some(s) = self.peers.get_mut(&peer) else {
+            return;
+        };
         if s.accepted_us {
             self.mark_ready(peer, Some(m));
         }
@@ -908,7 +920,28 @@ impl State {
         };
         s.verified = Some(m.clone());
         s.accepted_us = true;
+        self.open_gates(peer);
         self.mark_ready(peer, Some(m));
+    }
+
+    /// Let `peer` open streams for the gated protocols (Kademlia and the
+    /// request protocols other than auth).
+    fn open_gates(&mut self, peer: PeerId) {
+        let b = self.swarm.behaviour_mut();
+        b.kad.open(peer);
+        b.session.open(peer);
+        b.forward.open(peer);
+        b.chunk.open(peer);
+        b.announce.open(peer);
+    }
+
+    fn close_gates(&mut self, peer: &PeerId) {
+        let b = self.swarm.behaviour_mut();
+        b.kad.close(peer);
+        b.session.close(peer);
+        b.forward.close(peer);
+        b.chunk.close(peer);
+        b.announce.close(peer);
     }
 
     fn mark_ready(&mut self, peer: PeerId, member: Option<Member>) {
@@ -944,6 +977,7 @@ impl State {
             s.verified = None;
             s.accepted_us = false;
         }
+        self.close_gates(&peer);
         self.swarm.behaviour_mut().kad.remove_peer(&peer);
         self.book.remove_peer(&peer);
         self.blocked_until
@@ -1053,6 +1087,7 @@ impl State {
             Proto::Session => r.session,
             Proto::Forward => r.forward,
             Proto::Chunk => r.chunk,
+            Proto::ChunkBytes => r.chunk_bytes,
             Proto::Announce => r.announce,
         }
     }
@@ -1146,6 +1181,21 @@ impl State {
                 let _ = self.swarm.disconnect_peer_id(peer);
                 return;
             }
+            let unverified: usize = self
+                .peers
+                .values()
+                .filter(|s| s.verified.is_none() && !s.ready())
+                .map(|s| s.conns)
+                .sum();
+            let this_unverified = self
+                .peers
+                .get(&peer)
+                .is_some_and(|s| s.verified.is_none() && !s.ready());
+            if this_unverified && unverified > self.cfg.limits.max_unverified_connections {
+                tracing::debug!(%peer, unverified, "too many unverified connections; closing");
+                let _ = self.swarm.disconnect_peer_id(peer);
+                return;
+            }
             self.send_auth(peer);
         } else if first {
             // Public mode: ready as soon as connected.
@@ -1167,7 +1217,8 @@ impl State {
         } else {
             self.peers.remove(&peer);
         }
-        self.rate.forget(|(p, _)| *p == peer);
+        // Rate buckets are kept (the limiter is bounded): reconnecting must
+        // not refill them.
         self.handler.peer_gone(&peer);
         self.emit(NetEvent::PeerDisconnected(peer));
         if let Some(ws) = self.waiters.remove(&peer) {
@@ -1229,6 +1280,16 @@ impl State {
                             ErrorCode::RateLimited,
                             "too many auth attempts",
                         ))
+                    } else if matches!(
+                        self.peers.get(&peer).map(|s| &s.auth),
+                        Some(AuthState::Rejected { .. })
+                    ) {
+                        // Already refused (their verdict on us, or ours on
+                        // them, arrived first); just answer.
+                        AuthResponse::Error(ErrorMsg::new(
+                            ErrorCode::Unauthorized,
+                            "not a member of this swarm",
+                        ))
                     } else {
                         match self.verify_hello(peer, &request.0) {
                             Ok(m) => {
@@ -1250,11 +1311,12 @@ impl State {
                             }
                         }
                     };
-                    let refused = matches!(resp, AuthResponse::Error(_));
+                    // A refusal is not followed by an immediate close: the
+                    // tick closes rejected peers after a grace period, so
+                    // this response and the peer's own verdict on us are
+                    // both delivered (closing at once raced them and could
+                    // leave one side unaware it had been refused).
                     let _ = self.swarm.behaviour_mut().auth.send_response(channel, resp);
-                    if refused && self.blocked_until.contains_key(&peer) {
-                        // Response is queued; block once it is flushed (tick).
-                    }
                 }
                 rr::Message::Response {
                     request_id,
@@ -1266,24 +1328,15 @@ impl State {
                             Ok(m) => self.peer_accepted_us(peer, m),
                             Err(why) => {
                                 self.reject(peer, format!("outbound handshake: {why}"));
-                                self.block_now(peer);
                             }
                         },
                         AuthResponse::Error(e) => {
                             self.reject(peer, format!("peer refused us: {}", e.message));
-                            self.block_now(peer);
                         }
                     }
                 }
             },
-            rr::Event::ResponseSent { peer, .. } => {
-                if matches!(
-                    self.peers.get(&peer).map(|s| &s.auth),
-                    Some(AuthState::Rejected { .. })
-                ) {
-                    self.block_now(peer);
-                }
-            }
+            rr::Event::ResponseSent { .. } => {}
             rr::Event::OutboundFailure {
                 peer,
                 request_id,
@@ -1426,7 +1479,22 @@ impl State {
             rr::Event::Message { peer, message, .. } => match message {
                 rr::Message::Request {
                     request, channel, ..
-                } => match self.admit(&peer, Proto::Chunk) {
+                } => match self.admit(&peer, Proto::Chunk).and_then(|info| {
+                    let r = self.cfg.limits.rates.chunk_bytes;
+                    if self.rate.check_n(
+                        &(peer, Proto::ChunkBytes),
+                        r,
+                        Instant::now(),
+                        f64::from(request.len),
+                    ) {
+                        Ok(info)
+                    } else {
+                        Err(ErrorMsg::new(
+                            ErrorCode::RateLimited,
+                            "chunk byte budget spent; retry later",
+                        ))
+                    }
+                }) {
                     Err(err) => {
                         let _ = self
                             .swarm

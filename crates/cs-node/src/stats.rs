@@ -31,7 +31,8 @@ pub struct PeerStats {
     pub audits_passed: u64,
     /// Audits where this peer's output disagreed with another provider's.
     pub audit_mismatches: u64,
-    /// Never route to this peer again (lost an audit).
+    /// Never route to this peer again (lost `DISTRUST_AFTER_LOSSES`
+    /// tiebreak-confirmed audits).
     pub distrusted: bool,
     /// Unix seconds of the last observation.
     pub last_seen: u64,
@@ -71,7 +72,18 @@ struct StatsFile {
 pub struct LocalStats {
     path: Option<PathBuf>,
     peers: Mutex<HashMap<PeerId, PeerStats>>,
+    /// Unresolved audit disagreements per peer, this process only (never
+    /// saved): one disagreement without a tiebreak proves nothing about
+    /// which side was wrong.
+    strikes: Mutex<HashMap<PeerId, u32>>,
 }
+
+/// Unresolved audit strikes after which a peer is not routed to again for
+/// the life of this process.
+pub const STRIKE_LIMIT: u32 = 3;
+/// Tiebreak-confirmed audit losses after which a peer is distrusted for
+/// good.
+pub const DISTRUST_AFTER_LOSSES: u64 = 3;
 
 impl LocalStats {
     /// In-memory only.
@@ -79,6 +91,7 @@ impl LocalStats {
         Self {
             path: None,
             peers: Mutex::new(HashMap::new()),
+            strikes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -112,6 +125,7 @@ impl LocalStats {
         Ok(Self {
             path: Some(path),
             peers: Mutex::new(peers),
+            strikes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -182,9 +196,43 @@ impl LocalStats {
         self.update(peer, |s| s.distrusted = true);
     }
 
-    /// Whether the peer is distrusted.
+    /// Whether the peer is distrusted, for good or (after
+    /// [`STRIKE_LIMIT`] unresolved strikes) for this process.
     pub fn is_distrusted(&self, peer: &PeerId) -> bool {
         self.with(|m| m.get(peer).is_some_and(|s| s.distrusted))
+            || self.strikes(peer) >= STRIKE_LIMIT
+    }
+
+    /// An audit disagreement that no tiebreak resolved. Kept in memory
+    /// only.
+    pub fn strike(&self, peer: &PeerId) {
+        let mut g = match self.strikes.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !g.contains_key(peer) && g.len() >= MAX_PEERS {
+            g.clear();
+        }
+        *g.entry(*peer).or_insert(0) += 1;
+    }
+
+    /// Unresolved strikes recorded for the peer in this process.
+    pub fn strikes(&self, peer: &PeerId) -> u32 {
+        match self.strikes.lock() {
+            Ok(g) => g.get(peer).copied().unwrap_or(0),
+            Err(p) => p.into_inner().get(peer).copied().unwrap_or(0),
+        }
+    }
+
+    /// A tiebreak-confirmed audit loss: counted (and saved); the peer is
+    /// distrusted for good only after [`DISTRUST_AFTER_LOSSES`] of them.
+    pub fn audit_lost(&self, peer: &PeerId) {
+        self.update(peer, |s| {
+            s.audit_mismatches += 1;
+            if s.audit_mismatches >= DISTRUST_AFTER_LOSSES {
+                s.distrusted = true;
+            }
+        });
     }
 
     /// Write the file atomically (no-op for in-memory stats).
@@ -203,7 +251,8 @@ impl LocalStats {
 
 /// Write `data` to `path` atomically: a temporary file in the same
 /// directory, fsync, rename over the target, fsync the directory. With
-/// `private`, the file is created with mode 0600 on Unix.
+/// `private`, the file is created owner-only (mode 0600 on Unix, a
+/// protected user + `SYSTEM` DACL on Windows).
 pub fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -214,16 +263,16 @@ pub fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<
         tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ));
     let res = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        #[cfg(not(unix))]
-        let _ = private;
-        let mut f = opts.open(&tmp)?;
+        // Private files get mode 0600 on Unix and a protected owner-only
+        // DACL on Windows; the rename keeps either.
+        let mut f = if private {
+            cs_identity::create_new_private(&tmp)?
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?
+        };
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);

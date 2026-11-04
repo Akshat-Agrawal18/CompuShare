@@ -267,8 +267,16 @@ async fn failover_with_replan() {
         .find(|r| r.record.layers.len() == 8)
         .unwrap()
         .peer_id;
+    let first = recs
+        .iter()
+        .find(|r| r.record.layers.start() == 0 && r.record.layers.len() == 4)
+        .unwrap()
+        .peer_id;
     for _ in 0..5 {
         stats.success(&whole, 5000.0);
+        // Unknown peers cost at least the median measured latency, so the
+        // split route needs one fast measured hop to win.
+        stats.success(&first, 10.0);
     }
     let (out, s) = run_gen(&p, vec![10], &params(4)).await;
     assert_eq!(out, "<18><26><34><42>");
@@ -315,8 +323,53 @@ async fn audit_catches_cheater() {
     let (out, s) = run_gen(&p, vec![10], &params(3)).await;
     assert!(s.audits >= 1);
     assert!(s.audit_mismatches >= 1);
-    assert!(stats.is_distrusted(&ids[0]));
+    // The third provider broke the tie: the cheater lost once, which counts
+    // but is not yet a permanent distrust; the honest peers are untouched.
+    assert_eq!(stats.get(&ids[0]).audit_mismatches, 1);
+    assert!(!stats.get(&ids[0]).distrusted);
+    for id in &ids[1..] {
+        assert_eq!(stats.get(id).audit_mismatches, 0);
+        assert!(!stats.is_distrusted(id));
+    }
     // Once the cheater is dropped the output is honest from then on; the very
     // first token may have been taken from the auditor already.
     assert!(out.ends_with("<34>"), "{out}");
+}
+
+#[tokio::test]
+async fn unresolved_audit_distrusts_nobody() {
+    // Two providers disagree and there is no third: neither can be blamed.
+    let (net, ids) = FakeNet::new(&[(0, 8, Behave::Cheat), (0, 8, Behave::Honest)]);
+    let (p, stats) = pipeline(net, 1.0);
+    let (tx, _rx) = mpsc::channel(64);
+    let r = p.generate(vec![10], &params(3), tx).await;
+    assert!(r.is_err(), "both providers leave the run");
+    for id in &ids {
+        assert!(!stats.get(id).distrusted);
+        assert_eq!(stats.get(id).audit_mismatches, 0);
+        assert_eq!(stats.strikes(id), 1);
+    }
+    // Strikes are not saved and do not block routing yet.
+    assert!(!stats.is_distrusted(&ids[0]));
+}
+
+#[test]
+fn repeated_confirmed_losses_distrust() {
+    let stats = LocalStats::in_memory();
+    let p = PeerId::random();
+    for _ in 1..crate::stats::DISTRUST_AFTER_LOSSES {
+        stats.audit_lost(&p);
+        assert!(!stats.is_distrusted(&p));
+    }
+    stats.audit_lost(&p);
+    assert!(stats.is_distrusted(&p));
+    let q = PeerId::random();
+    for _ in 0..crate::stats::STRIKE_LIMIT {
+        stats.strike(&q);
+    }
+    assert!(stats.is_distrusted(&q));
+    assert!(
+        !stats.get(&q).distrusted,
+        "strikes never reach the saved file"
+    );
 }

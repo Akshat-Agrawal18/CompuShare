@@ -154,6 +154,8 @@ SessionResponse:
 
 The provider picks a random session id and binds it to the opening peer; it
 must reject forward or close calls for that session from any other peer.
+A provider refuses `Open` with `UNSUPPORTED` for a `dtype` its engine does
+not accept.
 
 ## 7. `/compushare/2/forward`
 
@@ -170,6 +172,13 @@ overflow `u32`. A smaller `pos` than the session length truncates the KV
 cache (regeneration, failover replay). An `Ok` response must echo `step` and
 have the same `dtype`, `n_tokens` and `n_embd` as the request; the client
 checks this (`ForwardResponse::check_matches`).
+
+A provider caps the rows per request (`n_tokens`, 512 by default; more is
+`BUDGET`) and charges rows to a per-peer token bucket (256 rows/s, burst of
+twice the context size by default; over budget is `RATE_LIMITED`). A request
+rejected before it reaches the engine leaves the session as it was. If the
+engine fails the step, the provider ends the session and frees its engine
+state; later calls for it get `NOT_FOUND`.
 
 ## 8. `/compushare/2/chunk`
 
@@ -334,13 +343,28 @@ an auth stream and sends its hello. A receiver accepts a hello only if
 list either side holds) and the certificate's `subject` equals the Ed25519
 key behind the remote libp2p peer id. A certificate copied from another
 member therefore fails: the Noise handshake already proved the peer holds the
-key of its peer id.
+key of its peer id. The receiver checks the certificate first and looks at
+the revocation list in the hello only if the certificate passes, so a
+non-member cannot make it verify or store a list; the cheap swarm and
+version checks run before the list's signature check.
 
 A peer is *ready* only when both directions succeeded: we verified its hello
-and it answered our request with `Ok`. Until then the node serves none of
-`session`, `forward`, `chunk` or `announce` to it (requests fail with
-`Unauthorized`). A peer that fails is disconnected and blocked for 10
-minutes. A peer that sends `Error` is treated the same way.
+and it answered our request with `Ok`. Each connection has a gate for
+inbound streams. Until the node has verified the peer's hello, the gate is
+closed and every inbound `session`, `forward`, `chunk`, `announce` and
+Kademlia stream from that peer is refused during protocol negotiation,
+before any of its bytes are read; at most 2 auth streams may be open at
+once. The node opens the gate after verifying the hello and before it sends
+its `Ok`, so a peer that has seen `Ok` finds the gate open. Requests that
+arrive after the gate opens but before the peer is ready fail with
+`Unauthorized`. At most 64 connections from peers that are not yet
+verified are kept; more are closed. A peer that fails is disconnected and
+blocked for 10 minutes (per peer id). A peer that sends `Error` is treated
+the same way. The disconnect comes 1 to 1.5 seconds after the verdict, not
+at once: both hellos cross at the same time, and closing straight away
+could drop the refusal or the other side's hello in flight, so one side
+would never learn the outcome. Until then only the auth protocol is open to
+that peer, and any further auth request gets `Error`.
 
 Revocation lists spread through the handshake: a receiver that sees a newer
 list signed by its authority adopts and persists it, re-checks every
@@ -360,7 +384,8 @@ under two keys: BLAKE3 in derive-key mode with context
 `compushare dht-range-key v1` over (swarm, manifest, layer range). The signed
 `ProviderRecord` itself is fetched directly from the provider with an
 `announce` Query, so the DHT never relays signed claims. In a private swarm
-without a pnet key, Kademlia and identify messages can reach a peer before
-its handshake completes. Kademlia routing entries are added only for ready
-peers.
+a node refuses inbound Kademlia streams until the peer's gate opens (see
+above), and adds Kademlia routing entries only for ready peers. Identify is
+not gated: without a pnet key, an outsider that connects learns our listen
+addresses, supported protocols and agent version. Use a PSK to hide those.
 

@@ -91,8 +91,19 @@ All CompuShare protocols run inside these connections:
 | `/compushare/2/chunk` | Model data between peers |
 
 libp2p's identify, ping, Kademlia, AutoNAT, relay and DCUtR protocols run
-alongside them. Peers that fail the membership handshake are disconnected
-and blocked for 10 minutes.
+alongside them. In a private swarm, a peer may open only auth streams
+(and identify, ping and relay traffic) to a node until that node has
+verified its certificate; its Kademlia and CompuShare request streams are
+refused until then. Peers that fail the membership handshake are
+disconnected and that peer id is blocked for 10 minutes.
+
+Consumers in a private swarm do not audit by default. To turn audits on,
+add this to `config.toml`:
+
+```toml
+[consumer]
+audit_rate = 0.05   # fraction of steps recomputed on a second provider
+```
 
 ## NAT and relays
 

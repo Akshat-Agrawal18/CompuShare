@@ -47,6 +47,13 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     /// Take one token for `key` at `now`. Returns false when the bucket is
     /// empty.
     pub fn check(&mut self, key: &K, rate: Rate, now: Instant) -> bool {
+        self.check_n(key, rate, now, 1.0)
+    }
+
+    /// Take `cost` tokens for `key` at `now`. Returns false (and takes
+    /// nothing) when the bucket holds fewer. A cost above the burst can
+    /// never pass.
+    pub fn check_n(&mut self, key: &K, rate: Rate, now: Instant, cost: f64) -> bool {
         if !self.buckets.contains_key(key) && self.buckets.len() >= self.max_keys {
             self.evict_oldest();
         }
@@ -57,8 +64,8 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
         let dt = now.saturating_duration_since(b.last).as_secs_f64();
         b.tokens = (b.tokens + dt * rate.per_sec).min(rate.burst);
         b.last = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
+        if b.tokens >= cost {
+            b.tokens -= cost;
             true
         } else {
             false
@@ -101,6 +108,21 @@ mod tests {
         // 0.5 s at 2/s refills one token.
         assert!(rl.check(&1, r, t0 + Duration::from_millis(500)));
         assert!(!rl.check(&1, r, t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn weighted_cost() {
+        let mut rl = RateLimiter::new(10);
+        let r = Rate::new(100.0, 250.0);
+        let t0 = Instant::now();
+        assert!(rl.check_n(&1, r, t0, 200.0));
+        assert!(!rl.check_n(&1, r, t0, 100.0));
+        assert!(rl.check_n(&1, r, t0, 50.0));
+        assert!(rl.check_n(&1, r, t0 + Duration::from_secs(1), 100.0));
+        assert!(
+            !rl.check_n(&2, r, t0, 251.0),
+            "above the burst never passes"
+        );
     }
 
     #[test]

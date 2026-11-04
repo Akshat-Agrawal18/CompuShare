@@ -17,7 +17,7 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use cs_node::chat::{ChatMessage, ChatTemplate};
+use cs_node::chat::{ChatMessage, ChatTemplate, PromptPart};
 use cs_node::pipeline::{
     FinishReason, GenEvent, GenSummary, GenerateParams, Pipeline, PipelineError,
 };
@@ -332,7 +332,7 @@ async fn chat_completions(
             "messages is empty",
         );
     }
-    let prompt = s.template.render(&msgs);
+    let prompt = s.template.render_parts(&msgs);
     let params = match s.params(
         &b.common,
         s.template.stops(),
@@ -378,7 +378,14 @@ async fn completions(
         Ok(p) => p,
         Err(r) => return r.into_response(),
     };
-    run(s, prompt, params, b.common.stream, false).await
+    run(
+        s,
+        vec![PromptPart::plain(prompt)],
+        params,
+        b.common.stream,
+        false,
+    )
+    .await
 }
 
 enum Out {
@@ -407,7 +414,7 @@ fn pipeline_status(e: &PipelineError) -> (StatusCode, &'static str) {
 
 fn start(
     s: Arc<ApiState>,
-    prompt: String,
+    prompt: Vec<PromptPart>,
     params: GenerateParams,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> mpsc::Receiver<Out> {
@@ -423,7 +430,7 @@ fn start(
                 }
             }
         };
-        let (res, ()) = tokio::join!(s.pipeline.generate_text(&prompt, &params, gtx), forward);
+        let (res, ()) = tokio::join!(s.pipeline.generate_parts(&prompt, &params, gtx), forward);
         if let Err(e) = &res {
             tracing::warn!(error = %e, "generation failed");
         }
@@ -436,7 +443,7 @@ fn start(
 
 async fn run(
     s: Arc<ApiState>,
-    prompt: String,
+    prompt: Vec<PromptPart>,
     params: GenerateParams,
     stream: bool,
     chat: bool,

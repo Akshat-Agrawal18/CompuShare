@@ -288,3 +288,59 @@ async fn public_mode_needs_no_cert() {
         .unwrap();
     assert_eq!(b.find_records(ManifestId([3; 32])).await.len(), 1);
 }
+
+async fn rejected_within(
+    ev: &mut tokio::sync::broadcast::Receiver<NetEvent>,
+    who: cs_net::PeerId,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Ok(NetEvent::PeerRejected { peer, .. }) if peer == who => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_member_is_rejected_on_both_sides() {
+    // Both sides send their hello at once; whichever verdict lands first
+    // must not cut the connection before the other side has reached its
+    // own verdict. Repeat to give the race a chance to show.
+    let auth = SwarmAuthority::new(Keypair::from_seed(&[1; 32]));
+    let other = SwarmAuthority::new(Keypair::from_seed(&[9; 32]));
+    for i in 0..8u8 {
+        let (ka, kc) = (
+            Keypair::from_seed(&[20 + i; 32]),
+            Keypair::from_seed(&[40 + i; 32]),
+        );
+        let (a, a_addr) = start(
+            &ka,
+            private(&auth, &ka, Role::Admin, 1, None),
+            vec![],
+            Arc::new(Echo),
+        )
+        .await;
+        let mut a_ev = a.subscribe();
+        let mut cfg = NetConfig::localhost(private(&other, &kc, Role::Admin, 1, None));
+        cfg.timeouts.auth = Duration::from_secs(3);
+        let c = Network::start(&kc, cfg, Arc::new(NoHandler)).await.unwrap();
+        let mut c_ev = c.subscribe();
+        c.add_address(a.local_peer_id(), a_addr).await.unwrap();
+        assert!(c.ready(a.local_peer_id()).await.is_err());
+        assert!(
+            rejected_within(&mut a_ev, c.local_peer_id()).await,
+            "round {i}: the member never refused the outsider"
+        );
+        assert!(
+            rejected_within(&mut c_ev, a.local_peer_id()).await,
+            "round {i}: the outsider never saw the refusal"
+        );
+        a.shutdown().await;
+        c.shutdown().await;
+    }
+}

@@ -172,7 +172,8 @@ can be turned back into text.
 - Model files are checked against a signed manifest, tensor by tensor,
   before the engine reads them. No program code is downloaded at runtime.
 - Each consumer ranks providers only by what it has measured itself, and
-  audits a sample of steps on a second provider. Nothing reputational is
+  can audit a sample of steps on a second provider (on by default on the
+  public network, opt-in in private swarms). Nothing reputational is
   gossiped.
 
 More: [architecture](docs/architecture.md),

@@ -58,6 +58,14 @@ fn open_new_private(path: &Path) -> std::io::Result<File> {
     o.open(path)
 }
 
+/// Create `path` (which must not exist) for writing, owner-only: mode
+/// `0600` on Unix, a protected user + `SYSTEM` DACL on Windows. For other
+/// crates that write private files with their own atomic-rename logic; a
+/// same-volume rename keeps the DACL.
+pub fn create_new_private(path: &Path) -> std::io::Result<File> {
+    open_new_private(path)
+}
+
 /// Write `contents` to `path` atomically, failing with
 /// [`IdentityError::AlreadyExists`] if `path` exists. The file is created
 /// with mode `0600` on Unix and, on Windows, with a protected DACL that

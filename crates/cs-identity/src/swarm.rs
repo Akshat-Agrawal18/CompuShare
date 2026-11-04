@@ -315,6 +315,15 @@ pub struct SignedRevocationList {
     signature: [u8; SIGNATURE_LEN],
 }
 
+impl SignedRevocationList {
+    /// The list, before its signature is checked. Use it only for cheap
+    /// pre-checks (swarm, version); trust it only after
+    /// [`TrustAnchor::accept_revocations`] returns it.
+    pub fn list_unverified(&self) -> &RevocationList {
+        &self.list
+    }
+}
+
 impl Encode for SignedRevocationList {
     fn encode(&self, w: &mut Writer) {
         self.list.encode(w);
@@ -488,12 +497,8 @@ impl TrustAnchor {
         current: Option<&RevocationList>,
         new: SignedRevocationList,
     ) -> Result<RevocationList, CertError> {
-        if !self
-            .authority
-            .verify(REVOCATION_CONTEXT, &new.list.to_bytes(), &new.signature)
-        {
-            return Err(CertError::BadSignature);
-        }
+        // Cheap checks first, so a stale or foreign list costs no
+        // signature check.
         if new.list.swarm_id != self.swarm_id {
             return Err(CertError::WrongSwarm);
         }
@@ -504,6 +509,12 @@ impl TrustAnchor {
                 current: cur.version,
                 new: new.list.version,
             });
+        }
+        if !self
+            .authority
+            .verify(REVOCATION_CONTEXT, &new.list.to_bytes(), &new.signature)
+        {
+            return Err(CertError::BadSignature);
         }
         Ok(new.list)
     }

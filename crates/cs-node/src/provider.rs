@@ -57,7 +57,18 @@ pub struct ProviderConfig {
     pub idle_timeout: Duration,
     /// Lifetime of signed records.
     pub record_ttl: Duration,
+    /// Most token rows in one forward request. Keep one request well inside
+    /// the engine's request timeout on this hardware; consumers send at most
+    /// 512 rows per request by default.
+    pub max_rows_per_forward: u32,
+    /// Token rows one peer may send per second, averaged (token bucket).
+    pub peer_rows_per_sec: f64,
+    /// Burst size of that bucket, in rows.
+    pub peer_rows_burst: f64,
 }
+
+/// Default for [`ProviderConfig::max_rows_per_forward`].
+pub const DEFAULT_MAX_ROWS_PER_FORWARD: u32 = 512;
 
 impl ProviderConfig {
     /// Defaults for a range.
@@ -72,8 +83,19 @@ impl ProviderConfig {
             total_ctx_budget: u64::from(n_ctx_max) * 8,
             idle_timeout: Duration::from_secs(300),
             record_ttl: Duration::from_secs(600),
+            max_rows_per_forward: DEFAULT_MAX_ROWS_PER_FORWARD,
+            peer_rows_per_sec: 256.0,
+            // A full prompt plus one failover replay of it.
+            peer_rows_burst: f64::from(n_ctx_max.max(1)) * 2.0,
         }
     }
+}
+
+/// Per-peer token bucket over forwarded rows.
+#[derive(Debug, Clone, Copy)]
+struct RowBucket {
+    tokens: f64,
+    last: Instant,
 }
 
 /// Counters, all monotonic except `sessions_open`.
@@ -189,7 +211,16 @@ pub struct ProviderService {
     /// Measured tokens per second (single session decode), f32 bits.
     throughput_bits: AtomicU64,
     chunks: Option<ChunkServer>,
+    /// Row budget per peer.
+    rows: std::sync::Mutex<HashMap<PeerId, RowBucket>>,
+    /// Peers whose connections closed, with the time; their sessions not
+    /// used since are dropped.
+    gone: std::sync::Mutex<HashMap<PeerId, Instant>>,
 }
+
+/// Most peers with a row bucket; beyond this the oldest buckets are dropped
+/// (which only ever makes the limiter more permissive).
+const MAX_ROW_BUCKETS: usize = 4096;
 
 impl std::fmt::Debug for ProviderService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -234,7 +265,51 @@ impl ProviderService {
             seq: AtomicU64::new(cs_net::unix_now().saturating_mul(1000)),
             throughput_bits: AtomicU64::new(0),
             chunks,
+            rows: std::sync::Mutex::new(HashMap::new()),
+            gone: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Take `rows` from `peer`'s row budget. False when it is spent.
+    fn take_rows(&self, peer: &PeerId, rows: u32) -> bool {
+        let Ok(mut m) = self.rows.lock() else {
+            return true;
+        };
+        let now = Instant::now();
+        let (rate, burst) = (
+            self.cfg.peer_rows_per_sec.max(0.0),
+            self.cfg.peer_rows_burst.max(1.0),
+        );
+        if !m.contains_key(peer)
+            && m.len() >= MAX_ROW_BUCKETS
+            && let Some(old) = m.iter().min_by_key(|(_, b)| b.last).map(|(p, _)| *p)
+        {
+            m.remove(&old);
+        }
+        let b = m.entry(*peer).or_insert(RowBucket {
+            tokens: burst,
+            last: now,
+        });
+        let dt = now.saturating_duration_since(b.last).as_secs_f64();
+        b.tokens = (b.tokens + dt * rate).min(burst);
+        b.last = now;
+        let need = f64::from(rows);
+        if b.tokens >= need {
+            b.tokens -= need;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close an engine session unless the engine restarted since it was
+    /// opened (a restart already dropped it).
+    async fn close_engine_session(&self, eid: [u8; 16], generation: u64) {
+        if generation == self.engine.generation()
+            && let Err(e) = self.engine.close_session(eid).await
+        {
+            tracing::debug!(error = %e, "engine close_session failed");
+        }
     }
 
     /// Configuration.
@@ -331,6 +406,12 @@ impl ProviderService {
                 format!("n_ctx must be in 1..={}", self.cfg.n_ctx_max),
             ));
         }
+        if !self.engine.accepts_dtype(dtype) {
+            return refuse(err(
+                ErrorCode::Unsupported,
+                format!("dtype {dtype:?} is not supported by this engine"),
+            ));
+        }
         let (net_id, engine_id) = match (random_bytes::<16>(), random_bytes::<16>()) {
             (Ok(a), Ok(b)) => (SessionId(a), b),
             _ => return refuse(err(ErrorCode::Internal, "random source failed")),
@@ -373,7 +454,7 @@ impl ProviderService {
                 self.metrics
                     .sessions_open
                     .store(s.map.len() as u64, Ordering::Relaxed);
-                tracing::debug!(peer = %peer.peer_id, session = %net_id, n_ctx, "session opened");
+                tracing::info!(peer = %peer.peer_id, session = %net_id, n_ctx, "session opened");
                 SessionResponse::Opened {
                     session_id: net_id,
                     n_ctx,
@@ -428,7 +509,16 @@ impl ProviderService {
             ));
         }
         let rows = t.n_tokens();
-        let engine_id = {
+        if rows > self.cfg.max_rows_per_forward {
+            return reject(err(
+                ErrorCode::Budget,
+                format!(
+                    "at most {} rows per forward request",
+                    self.cfg.max_rows_per_forward
+                ),
+            ));
+        }
+        let (engine_id, generation) = {
             let mut s = self.sessions.lock().await;
             let gen_now = self.engine.generation();
             let Some(x) = s.map.get_mut(&req.session_id) else {
@@ -470,10 +560,16 @@ impl ProviderService {
                 Some(end) if end <= x.n_ctx => {}
                 _ => return reject(err(ErrorCode::Budget, "session context exhausted")),
             }
+            if !self.take_rows(&peer.peer_id, rows) {
+                return reject(err(
+                    ErrorCode::RateLimited,
+                    "row budget for this peer is spent; retry later",
+                ));
+            }
             x.in_flight = true;
             x.next_step += 1;
             x.last_used = Instant::now();
-            x.engine_id
+            (x.engine_id, x.generation)
         };
         let started = Instant::now();
         let res = self.engine.forward(engine_id, req.pos, t).await;
@@ -502,33 +598,48 @@ impl ProviderService {
                 }
             }
             Ok(_) => {
-                // The engine host already validates shapes; treat as a crash.
+                // The engine host already validates shapes; drop the session
+                // and free its engine state.
                 s.map.remove(&req.session_id);
+                self.metrics
+                    .sessions_open
+                    .store(s.map.len() as u64, Ordering::Relaxed);
+                drop(s);
                 inc(&self.metrics.forwards_failed);
+                self.close_engine_session(engine_id, generation).await;
                 ForwardResponse::Error(err(ErrorCode::Internal, "engine returned a bad shape"))
             }
             Err(e) => {
                 inc(&self.metrics.forwards_failed);
-                let msg = match &e {
+                let (msg, close) = match &e {
                     EngineFailure::Crashed(_) => {
                         inc(&self.metrics.engine_restarts);
                         // Every session is gone after a restart.
                         s.map.clear();
-                        err(ErrorCode::Internal, "engine failure; session lost")
+                        (
+                            err(ErrorCode::Internal, "engine failure; session lost"),
+                            false,
+                        )
                     }
                     EngineFailure::Budget(m) => {
                         s.map.remove(&req.session_id);
-                        err(ErrorCode::Budget, m.clone())
+                        (err(ErrorCode::Budget, m.clone()), true)
                     }
                     EngineFailure::BadRequest(m) | EngineFailure::BadState(m) => {
                         // The engine's KV state for this session is now unknown.
                         s.map.remove(&req.session_id);
-                        err(ErrorCode::BadState, m.clone())
+                        (err(ErrorCode::BadState, m.clone()), true)
                     }
                 };
                 self.metrics
                     .sessions_open
                     .store(s.map.len() as u64, Ordering::Relaxed);
+                drop(s);
+                if close {
+                    // The engine still holds the session (and its KV slot);
+                    // without this every such failure leaks one slot.
+                    self.close_engine_session(engine_id, generation).await;
+                }
                 ForwardResponse::Error(msg)
             }
         }
@@ -538,13 +649,20 @@ impl ProviderService {
     pub async fn evict_idle(&self) -> usize {
         let cutoff = self.cfg.idle_timeout;
         let gen_now = self.engine.generation();
+        let gone: HashMap<PeerId, Instant> = self
+            .gone
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
         let victims: Vec<([u8; 16], u64)> = {
             let mut s = self.sessions.lock().await;
             let ids: Vec<SessionId> = s
                 .map
                 .iter()
                 .filter(|(_, x)| {
-                    !x.in_flight && (x.last_used.elapsed() >= cutoff || x.generation != gen_now)
+                    let left = gone.get(&x.owner).is_some_and(|at| x.last_used <= *at);
+                    !x.in_flight
+                        && (left || x.last_used.elapsed() >= cutoff || x.generation != gen_now)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -571,7 +689,7 @@ impl ProviderService {
 
     /// Drop every session of a peer (it disconnected or lost membership).
     pub async fn drop_peer(&self, peer: &PeerId) {
-        let victims: Vec<[u8; 16]> = {
+        let victims: Vec<([u8; 16], u64)> = {
             let mut s = self.sessions.lock().await;
             let ids: Vec<SessionId> = s
                 .map
@@ -582,16 +700,29 @@ impl ProviderService {
             let v = ids
                 .iter()
                 .filter_map(|id| s.map.remove(id))
-                .map(|x| x.engine_id)
+                .map(|x| (x.engine_id, x.generation))
                 .collect();
             self.metrics
                 .sessions_open
                 .store(s.map.len() as u64, Ordering::Relaxed);
             v
         };
-        for eid in victims {
-            let _ = self.engine.close_session(eid).await;
+        for (eid, generation) in victims {
+            self.close_engine_session(eid, generation).await;
         }
+    }
+
+    /// Note that a peer's connections closed. Its sessions that are not used
+    /// again are dropped at the next eviction pass (or right away through
+    /// [`HandlerSlot`]).
+    pub fn mark_gone(&self, peer: &PeerId) {
+        if let Ok(mut g) = self.gone.lock() {
+            if g.len() >= MAX_ROW_BUCKETS {
+                g.clear();
+            }
+            g.insert(*peer, Instant::now());
+        }
+        // The row bucket stays: reconnecting must not refill it.
     }
 
     /// Stop admitting sessions, wait up to `grace` for in-flight steps, then
@@ -693,9 +824,10 @@ impl InboundHandler for ProviderService {
         }
     }
 
-    fn peer_gone(&self, _peer: &PeerId) {
-        // Sessions survive short disconnects (the consumer may reconnect);
-        // idle eviction reclaims them otherwise.
+    fn peer_gone(&self, peer: &PeerId) {
+        // Sessions the peer does not use again are dropped by the next
+        // eviction pass.
+        self.mark_gone(peer);
     }
 }
 
@@ -724,6 +856,19 @@ impl InboundHandler for HandlerSlot {
         match self.chunk_server() {
             Some(c) => c.serve(&req).await,
             None => ChunkResponse::Error(err(ErrorCode::NotFound, "no model data served")),
+        }
+    }
+
+    fn peer_gone(&self, peer: &PeerId) {
+        let Some(p) = self.get() else {
+            return;
+        };
+        p.mark_gone(peer);
+        // Free its sessions now rather than at the next eviction tick.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                p.evict_idle().await;
+            });
         }
     }
 }
@@ -773,8 +918,15 @@ mod tests {
     struct FakeBlocks {
         sessions: std::sync::Mutex<HashMap<[u8; 16], u32>>,
         fail_next: AtomicBool,
+        /// Next forward fails with BAD_ARG (e.g. a non-finite result).
+        bad_next: AtomicBool,
+        /// Refuse f16 sessions.
+        no_f16: AtomicBool,
         generation: AtomicU64,
     }
+
+    /// Engine-side session limit of the fake, like `max_sessions` in LOAD.
+    const FAKE_ENGINE_SESSIONS: usize = 3;
 
     #[async_trait]
     impl BlockEngine for FakeBlocks {
@@ -787,8 +939,15 @@ mod tests {
         fn generation(&self) -> u64 {
             self.generation.load(Ordering::SeqCst)
         }
+        fn accepts_dtype(&self, dtype: DType) -> bool {
+            dtype == DType::F32 || !self.no_f16.load(Ordering::SeqCst)
+        }
         async fn open_session(&self, id: [u8; 16], n_ctx: u32) -> Result<(), EngineFailure> {
-            self.sessions.lock().unwrap().insert(id, n_ctx);
+            let mut s = self.sessions.lock().unwrap();
+            if s.len() >= FAKE_ENGINE_SESSIONS {
+                return Err(EngineFailure::Budget("max_sessions".into()));
+            }
+            s.insert(id, n_ctx);
             Ok(())
         }
         async fn forward(
@@ -804,6 +963,9 @@ mod tests {
             }
             if !self.sessions.lock().unwrap().contains_key(&id) {
                 return Err(EngineFailure::BadState("unknown".into()));
+            }
+            if self.bad_next.swap(false, Ordering::SeqCst) {
+                return Err(EngineFailure::BadRequest("result is not finite".into()));
             }
             let v: Vec<f32> = input.to_f32().iter().map(|x| x + 4.0).collect();
             Ok(Tensor::from_f32(input.n_tokens(), input.n_embd(), &v).unwrap())
@@ -990,6 +1152,90 @@ mod tests {
         // New sessions work again.
         let id3 = open(&s, &a, 8).await.unwrap();
         run(&s, &a, fwd(id3, 0, 0, 1, 4)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_forwards_free_engine_sessions() {
+        let (e, s) = svc();
+        let a = peer(1);
+        // Far more rounds than the engine has slots: each failure must
+        // release its engine session.
+        for _ in 0..(FAKE_ENGINE_SESSIONS * 4) {
+            let id = open(&s, &a, 8).await.expect("open after failures");
+            e.bad_next.store(true, Ordering::SeqCst);
+            assert_eq!(
+                run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code,
+                ErrorCode::BadState
+            );
+        }
+        assert!(e.sessions.lock().unwrap().is_empty());
+        let id = open(&s, &a, 8).await.unwrap();
+        run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_dtype_refused_at_open() {
+        let (e, s) = svc();
+        e.no_f16.store(true, Ordering::SeqCst);
+        let req = SessionRequest::Open {
+            manifest_id: ManifestId([1; 32]),
+            layers: LayerRange::new(0, 4).unwrap(),
+            n_ctx: 8,
+            dtype: DType::F16,
+        };
+        assert!(matches!(
+            InboundHandler::session(&s, peer(1), req).await,
+            SessionResponse::Error(e) if e.code == ErrorCode::Unsupported
+        ));
+        assert!(e.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn row_limits() {
+        let e = Arc::new(FakeBlocks::default());
+        let mut cfg = ProviderConfig::new(ManifestId([1; 32]), LayerRange::new(0, 4).unwrap(), 64);
+        cfg.max_rows_per_forward = 16;
+        cfg.peer_rows_per_sec = 0.0;
+        cfg.peer_rows_burst = 24.0;
+        let s = ProviderService::new(cfg, e, None).unwrap();
+        let a = peer(1);
+        let id = open(&s, &a, 64).await.unwrap();
+        // Too many rows in one request.
+        assert_eq!(
+            run(&s, &a, fwd(id, 0, 0, 17, 4)).await.unwrap_err().code,
+            ErrorCode::Budget
+        );
+        run(&s, &a, fwd(id, 0, 0, 16, 4)).await.unwrap();
+        // 8 rows left in the bucket.
+        assert_eq!(
+            run(&s, &a, fwd(id, 1, 16, 9, 4)).await.unwrap_err().code,
+            ErrorCode::RateLimited
+        );
+        run(&s, &a, fwd(id, 1, 16, 8, 4)).await.unwrap();
+        // Another peer has its own bucket.
+        let b = peer(2);
+        let id_b = open(&s, &b, 64).await.unwrap();
+        run(&s, &b, fwd(id_b, 0, 0, 16, 4)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_gone_frees_its_sessions() {
+        let (e, s) = svc();
+        let (a, b) = (peer(1), peer(2));
+        let ida = open(&s, &a, 8).await.unwrap();
+        let idb = open(&s, &b, 8).await.unwrap();
+        InboundHandler::peer_gone(&s, &a.peer_id);
+        s.evict_idle().await;
+        assert_eq!(e.sessions.lock().unwrap().len(), 1);
+        assert_eq!(
+            run(&s, &a, fwd(ida, 0, 0, 1, 4)).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        run(&s, &b, fwd(idb, 0, 0, 1, 4)).await.unwrap();
+        // A session opened after the peer came back is kept.
+        let ida2 = open(&s, &a, 8).await.unwrap();
+        s.evict_idle().await;
+        run(&s, &a, fwd(ida2, 0, 0, 1, 4)).await.unwrap();
     }
 
     #[tokio::test]

@@ -213,6 +213,15 @@ impl Gate {
     /// Accept `srl` if it verifies and is newer than the current list.
     /// Returns whether the list changed.
     pub fn offer_revocations(&mut self, srl: &SignedRevocationList) -> bool {
+        let l = srl.list_unverified();
+        if l.swarm_id != self.anchor.swarm_id()
+            || self
+                .revocations
+                .as_ref()
+                .is_some_and(|cur| l.version <= cur.version)
+        {
+            return false;
+        }
         match self
             .anchor
             .accept_revocations(self.revocations.as_ref(), srl.clone())
@@ -231,18 +240,23 @@ impl Gate {
     }
 
     /// Verify a hello from `peer` at `now`. Revocations it carries are
-    /// considered first. Returns the member and whether our revocation list
-    /// changed.
+    /// considered only once its certificate checks out, so a non-member
+    /// cannot make us verify (or store) a list. Returns the member and
+    /// whether our revocation list changed.
     pub fn verify(
         &mut self,
         peer: &PeerId,
         hello: &AuthHello,
         now: u64,
     ) -> (Result<Member, AuthFailure>, bool) {
+        if let Err(e) = self.check(peer, hello, now) {
+            return (Err(e), false);
+        }
         let updated = hello
             .revocations
             .as_ref()
             .is_some_and(|srl| self.offer_revocations(srl));
+        // A newer list may revoke the sender itself.
         (self.check(peer, hello, now), updated)
     }
 
@@ -391,6 +405,20 @@ mod tests {
         // Same version again is not "newer".
         assert!(!f.gate.offer_revocations(&srl));
         assert_eq!(f.gate.own_hello().revocations.as_ref(), Some(&srl));
+    }
+
+    #[test]
+    fn non_member_cannot_push_revocations() {
+        let mut f = fx();
+        let rl = RevocationList::new(f.auth.swarm_id(), 1, 100, vec![2], vec![]).unwrap();
+        let srl = f.auth.sign_revocations(rl).unwrap();
+        // A valid list, carried by a hello whose certificate has expired.
+        let mut h = hello(&f, &f.b, 2);
+        h.revocations = Some(srl);
+        let (m, upd) = f.gate.verify(&pid(&f.b), &h, 20_000);
+        assert!(m.is_err());
+        assert!(!upd);
+        assert!(f.gate.revocations().is_none());
     }
 
     #[test]

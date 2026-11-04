@@ -164,15 +164,20 @@ Records are claims, not reputation.
 **Local stats only.** Each consumer keeps its own measurements of each peer
 (latency, successes, failures, audits) in a local file with mode `0600`.
 Nothing about other peers is gossiped or accepted from others. Route
-planning uses these measurements, penalizes chains that reuse the same
+planning uses these measurements (a peer not yet measured costs no less
+than the median measured peer), penalizes chains that reuse the same
 network prefix (IPv4 /24, IPv6 /48), and never uses a peer marked
 distrusted.
 
-**Audits.** On a random 5% of steps (the default), the consumer has a
-second provider for the same range recompute the step and compares the two
-outputs with a relative tolerance of 0.02. On a mismatch both are recorded,
-the less trusted one is never used again, and if that was the primary the
-auditor takes over. This is sampled detection, not a proof that any single
+**Audits.** On a random 5% of steps (the default on the public network;
+off by default in a private swarm, set `[consumer] audit_rate` to turn it
+on), the consumer has a second provider for the same range recompute the
+step and compares the two outputs with a relative tolerance of 0.02. On a
+mismatch a third provider, if one serves the range, replays the session and
+breaks the tie; the loser is excluded for the run and charged a loss, and
+if that was the primary the auditor takes over. With no third provider
+both are excluded for this run only and get an in-memory strike. A peer is
+distrusted for good after 3 confirmed losses. This is sampled detection, not a proof that any single
 answer is correct, and it needs two providers for the same range.
 
 **Public network.** `cs-net` also has a public mode with no membership:

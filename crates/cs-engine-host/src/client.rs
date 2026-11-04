@@ -157,6 +157,7 @@ fn forward_stderr(stderr: tokio::process::ChildStderr, pid: Option<u32>) {
         let mut buf = vec![0u8; 8192];
         let mut line: Vec<u8> = Vec::new();
         const MAX_LINE: usize = 4096;
+        let mut limit = LineLimit::new(std::time::Instant::now());
         loop {
             let n = match r.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
@@ -164,7 +165,7 @@ fn forward_stderr(stderr: tokio::process::ChildStderr, pid: Option<u32>) {
             };
             for &b in &buf[..n] {
                 if b == b'\n' {
-                    log_line(&line, pid);
+                    limit.emit(&line, pid, std::time::Instant::now());
                     line.clear();
                 } else if line.len() < MAX_LINE {
                     line.push(b);
@@ -172,14 +173,73 @@ fn forward_stderr(stderr: tokio::process::ChildStderr, pid: Option<u32>) {
             }
         }
         if !line.is_empty() {
-            log_line(&line, pid);
+            limit.emit(&line, pid, std::time::Instant::now());
         }
+        limit.flush(pid);
     });
+}
+
+/// Token bucket for engine log lines, so a misbehaving engine cannot
+/// flood the node's log.
+struct LineLimit {
+    tokens: f64,
+    last: std::time::Instant,
+    dropped: u64,
+}
+
+impl LineLimit {
+    const PER_SEC: f64 = 50.0;
+    const BURST: f64 = 200.0;
+
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            tokens: Self::BURST,
+            last: now,
+            dropped: 0,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + dt * Self::PER_SEC).min(Self::BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit(&mut self, raw: &[u8], pid: Option<u32>, now: std::time::Instant) {
+        if self.allow(now) {
+            self.flush(pid);
+            log_line(raw, pid);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    fn flush(&mut self, pid: Option<u32>) {
+        if self.dropped > 0 {
+            tracing::warn!(target: "cs_engine", pid, suppressed = self.dropped, "engine log lines suppressed");
+            self.dropped = 0;
+        }
+    }
+}
+
+/// Replace control characters (ANSI escapes, C1 codes, carriage returns)
+/// so engine output cannot rewrite the terminal or forge log lines.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() && c != '\t' { '?' } else { c })
+        .collect()
 }
 
 fn log_line(raw: &[u8], pid: Option<u32>) {
     let s = String::from_utf8_lossy(raw);
-    let s = s.trim_end_matches('\r');
+    let s = sanitize(s.trim_end_matches('\r'));
+    let s = s.as_str();
     let body = s.strip_prefix("cs-engine: ").unwrap_or(s);
     let (level, msg) = match body.split_once(": ") {
         Some((l, m))
@@ -713,4 +773,26 @@ impl Engine {
 enum Fail {
     Io(String),
     Codec(CodecError),
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn control_chars_are_replaced() {
+        assert_eq!(sanitize("a\x1b[2Jb\u{9b}c\td"), "a?[2Jb?c\td");
+    }
+
+    #[test]
+    fn line_flood_is_capped() {
+        let t0 = std::time::Instant::now();
+        let mut l = LineLimit::new(t0);
+        let ok = (0..1000).filter(|_| l.allow(t0)).count();
+        assert_eq!(ok, LineLimit::BURST as usize);
+        // One second later about PER_SEC more lines pass.
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let ok = (0..1000).filter(|_| l.allow(t1)).count();
+        assert_eq!(ok, LineLimit::PER_SEC as usize);
+    }
 }
