@@ -1,0 +1,9 @@
+/target
+/engine/build*/
+/engine/third_party/
+__pycache__/
+*.pyc
+.venv/
+*.gguf
+/tests/e2e/.work/
+.DS_Store
