@@ -2,6 +2,7 @@
 name = "cs-net"
 description = "CompuShare v2 networking: libp2p swarm, protocols, membership gating and provider discovery."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 # libp2p 0.57 needs Rust 1.88.

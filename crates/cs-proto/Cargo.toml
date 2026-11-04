@@ -2,6 +2,7 @@
 name = "cs-proto"
 description = "CompuShare v2 peer-to-peer wire formats: strict canonical encoding, framing and protocol messages."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

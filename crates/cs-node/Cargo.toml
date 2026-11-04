@@ -2,6 +2,7 @@
 name = "cs-node"
 description = "CompuShare v2 node logic: provider service, placement, routing, sampling, consumer pipeline with failover and audits."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 # Inherits libp2p's MSRV through cs-net.

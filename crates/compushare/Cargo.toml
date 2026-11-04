@@ -2,6 +2,7 @@
 name = "compushare"
 description = "CompuShare v2 command line: node setup, private swarms, models, providing layers, chat and a local OpenAI-compatible API."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 # Inherits libp2p's MSRV through cs-net.

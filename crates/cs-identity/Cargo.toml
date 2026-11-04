@@ -2,6 +2,7 @@
 name = "cs-identity"
 description = "CompuShare v2 identity: node keys, swarm authorities, membership certificates, revocations, invites and pnet keys."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

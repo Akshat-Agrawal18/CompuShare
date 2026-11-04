@@ -4,6 +4,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # paste is unmaintained (no fix exists); pulled in by netlink-packet-core via libp2p if-watch.
+  # Compile-time macro only, no runtime exposure. Revisit when libp2p drops it.
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained proc-macro via libp2p if-watch; no safe upgrade" },
+]
 
 [licenses]
 version = 2
@@ -13,6 +18,7 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
