@@ -41,9 +41,8 @@ impl ChatTemplate {
             ChatTemplate::Zephyr
         } else if n.contains("mistral") || n.contains("llama-2") || n.contains("llama2") {
             ChatTemplate::Llama2
-        } else if n.contains("qwen") || n.contains("chatml") || n.contains("hermes") {
-            ChatTemplate::ChatMl
         } else {
+            // Qwen, Hermes, explicit "chatml", and the default.
             ChatTemplate::ChatMl
         }
     }
@@ -83,7 +82,10 @@ impl ChatTemplate {
         match self {
             ChatTemplate::ChatMl => {
                 for m in messages {
-                    s.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+                    s.push_str(&format!(
+                        "<|im_start|>{}\n{}<|im_end|>\n",
+                        m.role, m.content
+                    ));
                 }
                 s.push_str("<|im_start|>assistant\n");
             }
@@ -105,7 +107,9 @@ impl ChatTemplate {
                         "assistant" => s.push_str(&format!(" {} </s>", m.content.trim())),
                         _ => {
                             let body = match system.take() {
-                                Some(sys) => format!("<<SYS>>\n{sys}\n<</SYS>>\n\n{}", m.content.trim()),
+                                Some(sys) => {
+                                    format!("<<SYS>>\n{sys}\n<</SYS>>\n\n{}", m.content.trim())
+                                }
                                 None => m.content.trim().to_owned(),
                             };
                             s.push_str(&format!("<s>[INST] {body} [/INST]"));
@@ -158,10 +162,24 @@ mod tests {
             ChatTemplate::ChatMl.render(&msgs()),
             "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
         );
-        assert!(ChatTemplate::Llama2.render(&msgs()).starts_with("<s>[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST]"));
-        assert!(ChatTemplate::Llama3.render(&msgs()).ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
-        assert_eq!(ChatTemplate::detect("TinyLlama-1.1B-Chat"), ChatTemplate::Zephyr);
-        assert_eq!(ChatTemplate::detect("Meta-Llama-3-8B-Instruct"), ChatTemplate::Llama3);
+        assert!(
+            ChatTemplate::Llama2
+                .render(&msgs())
+                .starts_with("<s>[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST]")
+        );
+        assert!(
+            ChatTemplate::Llama3
+                .render(&msgs())
+                .ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        );
+        assert_eq!(
+            ChatTemplate::detect("TinyLlama-1.1B-Chat"),
+            ChatTemplate::Zephyr
+        );
+        assert_eq!(
+            ChatTemplate::detect("Meta-Llama-3-8B-Instruct"),
+            ChatTemplate::Llama3
+        );
         assert_eq!(ChatTemplate::parse("plain"), Some(ChatTemplate::Plain));
     }
 }

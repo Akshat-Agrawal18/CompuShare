@@ -4,8 +4,8 @@ use std::io::IsTerminal;
 
 use anyhow::{Context, Result, bail};
 use cs_identity::{
-    InviteToken, KeyKind, Keypair, PreSharedKey, PublicKey, RevocationList, Role, SignedRevocationList,
-    SwarmAuthority,
+    InviteToken, KeyKind, Keypair, PreSharedKey, PublicKey, RevocationList, Role,
+    SignedRevocationList, SwarmAuthority,
 };
 use cs_net::{PrivateSwarm, SwarmMode};
 use cs_proto::{Decode, Encode};
@@ -61,15 +61,22 @@ pub fn parse_member_key(s: &str) -> Result<PublicKey> {
     if let Ok(k) = PublicKey::from_base64(s.trim()) {
         return Ok(k);
     }
-    let pid: cs_net::PeerId = s.trim().parse().context("expected a node public key (base64) or a peer id")?;
+    let pid: cs_net::PeerId = s
+        .trim()
+        .parse()
+        .context("expected a node public key (base64) or a peer id")?;
     let pk = cs_net::key_from_peer_id(&pid).context("peer id does not carry an Ed25519 key")?;
     PublicKey::try_from(pk).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// The node key (must exist: run `compushare init`).
 pub fn node_key(paths: &Paths) -> Result<Keypair> {
-    Keypair::load(&paths.node_key(), KeyKind::Node)
-        .with_context(|| format!("no node key at {}; run `compushare init` first", paths.node_key().display()))
+    Keypair::load(&paths.node_key(), KeyKind::Node).with_context(|| {
+        format!(
+            "no node key at {}; run `compushare init` first",
+            paths.node_key().display()
+        )
+    })
 }
 
 /// This node's invite, if it joined a swarm.
@@ -79,13 +86,17 @@ pub fn membership(paths: &Paths) -> Result<Option<InviteToken>> {
         return Ok(None);
     }
     let s = read_private(&p)?;
-    Ok(Some(InviteToken::from_text(&s).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?))
+    Ok(Some(
+        InviteToken::from_text(&s).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?,
+    ))
 }
 
 /// The newest stored revocation list.
 pub fn revocations(paths: &Paths) -> Result<Option<SignedRevocationList>> {
     match std::fs::read(paths.revocations()) {
-        Ok(b) => Ok(Some(SignedRevocationList::from_bytes(&b).context("revocations file is corrupt")?)),
+        Ok(b) => Ok(Some(
+            SignedRevocationList::from_bytes(&b).context("revocations file is corrupt")?,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -117,9 +128,18 @@ fn save_admin(paths: &Paths, st: &AdminState) -> Result<()> {
 }
 
 /// `swarm create`.
-pub fn create(paths: &Paths, name: &str, psk: bool, days: u64, bootstrap: Vec<String>) -> Result<()> {
+pub fn create(
+    paths: &Paths,
+    name: &str,
+    psk: bool,
+    days: u64,
+    bootstrap: Vec<String>,
+) -> Result<()> {
     if paths.authority_key().exists() || paths.membership().exists() {
-        bail!("this node already belongs to a swarm ({}); remove it first", paths.swarm_dir().display());
+        bail!(
+            "this node already belongs to a swarm ({}); remove it first",
+            paths.swarm_dir().display()
+        );
     }
     let me = node_key(paths)?;
     private_dir(&paths.swarm_dir())?;
@@ -127,9 +147,26 @@ pub fn create(paths: &Paths, name: &str, psk: bool, days: u64, bootstrap: Vec<St
     auth_key.save_new(&paths.authority_key(), KeyKind::Authority)?;
     let auth = SwarmAuthority::new(auth_key);
     let t = now();
-    let cert = auth.issue(me.public_key(), Role::Admin, t.saturating_sub(CERT_SKEW_SECS), t + days * 86_400, 1)?;
-    let psk = if psk { Some(PreSharedKey::generate()?) } else { None };
-    let inv = InviteToken::new(name.to_owned(), *auth.anchor().authority(), cert, psk, bootstrap, t)?;
+    let cert = auth.issue(
+        me.public_key(),
+        Role::Admin,
+        t.saturating_sub(CERT_SKEW_SECS),
+        t + days * 86_400,
+        1,
+    )?;
+    let psk = if psk {
+        Some(PreSharedKey::generate()?)
+    } else {
+        None
+    };
+    let inv = InviteToken::new(
+        name.to_owned(),
+        *auth.anchor().authority(),
+        cert,
+        psk,
+        bootstrap,
+        t,
+    )?;
     save_invite(paths, &inv)?;
     save_admin(
         paths,
@@ -147,13 +184,24 @@ pub fn create(paths: &Paths, name: &str, psk: bool, days: u64, bootstrap: Vec<St
     )?;
     println!("Created swarm {name:?} (id {}).", auth.swarm_id());
     println!("This node is its admin. Invite members with:");
-    println!("  compushare swarm invite --key <their node key> [--role provider|consumer] [--bootstrap <this node's address>]");
-    println!("Keep {} secret and backed up.", paths.authority_key().display());
+    println!(
+        "  compushare swarm invite --key <their node key> [--role provider|consumer] [--bootstrap <this node's address>]"
+    );
+    println!(
+        "Keep {} secret and backed up.",
+        paths.authority_key().display()
+    );
     Ok(())
 }
 
 /// `swarm invite`. Prints the token.
-pub fn invite(paths: &Paths, key: &str, role: &str, days: u64, bootstrap: Vec<String>) -> Result<String> {
+pub fn invite(
+    paths: &Paths,
+    key: &str,
+    role: &str,
+    days: u64,
+    bootstrap: Vec<String>,
+) -> Result<String> {
     let (auth, mut st) = load_admin(paths)?;
     let mine = membership(paths)?.context("admin membership missing")?;
     let subject = parse_member_key(key)?;
@@ -161,12 +209,25 @@ pub fn invite(paths: &Paths, key: &str, role: &str, days: u64, bootstrap: Vec<St
     let t = now();
     let serial = st.next_serial;
     let not_after = t + days * 86_400;
-    let cert = auth.issue(subject, role, t.saturating_sub(CERT_SKEW_SECS), not_after, serial)?;
+    let cert = auth.issue(
+        subject,
+        role,
+        t.saturating_sub(CERT_SKEW_SECS),
+        not_after,
+        serial,
+    )?;
     let mut boot = bootstrap;
     if boot.is_empty() {
         boot = mine.bootstrap.clone();
     }
-    let inv = InviteToken::new(st.name.clone(), *auth.anchor().authority(), cert, mine.psk.clone(), boot, t)?;
+    let inv = InviteToken::new(
+        st.name.clone(),
+        *auth.anchor().authority(),
+        cert,
+        mine.psk.clone(),
+        boot,
+        t,
+    )?;
     st.next_serial += 1;
     st.issued.push(Issued {
         serial,
@@ -185,10 +246,14 @@ pub fn join(paths: &Paths, token: &str) -> Result<()> {
     let m = inv
         .verify_for(&me.public_key(), now(), CERT_SKEW_SECS)
         .map_err(|e| anyhow::anyhow!("invite does not grant this node membership: {e}"))?;
-    if let Some(cur) = membership(paths)? {
-        if cur.anchor().swarm_id() != inv.anchor().swarm_id() {
-            bail!("this node already belongs to swarm {:?}; remove {} first", cur.swarm_name, paths.membership().display());
-        }
+    if let Some(cur) = membership(paths)?
+        && cur.anchor().swarm_id() != inv.anchor().swarm_id()
+    {
+        bail!(
+            "this node already belongs to swarm {:?}; remove {} first",
+            cur.swarm_name,
+            paths.membership().display()
+        );
     }
     save_invite(paths, &inv)?;
     println!(
@@ -217,7 +282,13 @@ pub fn revoke(paths: &Paths, serials: Vec<u64>, keys: Vec<String>) -> Result<()>
         .iter()
         .map(|k| PublicKey::from_base64(k))
         .collect::<Result<_, _>>()?;
-    let rl = RevocationList::new(auth.swarm_id(), st.revocation_version, now(), st.revoked_serials.clone(), keys)?;
+    let rl = RevocationList::new(
+        auth.swarm_id(),
+        st.revocation_version,
+        now(),
+        st.revoked_serials.clone(),
+        keys,
+    )?;
     let srl = auth.sign_revocations(rl)?;
     save_revocations(paths, &srl)?;
     save_admin(paths, &st)?;
@@ -237,12 +308,17 @@ pub fn status(paths: &Paths) -> Result<()> {
     };
     let me = node_key(paths)?;
     let anchor = inv.anchor();
-    let rl = revocations(paths)?
-        .and_then(|srl| anchor.accept_revocations(None, srl).ok());
+    let rl = revocations(paths)?.and_then(|srl| anchor.accept_revocations(None, srl).ok());
     println!("Swarm:        {:?}", inv.swarm_name);
     println!("Swarm id:     {}", anchor.swarm_id());
     println!("Authority:    {}", anchor.authority());
-    match anchor.verify_peer(&me.public_key().to_peer_key(), inv.cert(), now(), CERT_SKEW_SECS, rl.as_ref()) {
+    match anchor.verify_peer(
+        &me.public_key().to_peer_key(),
+        inv.cert(),
+        now(),
+        CERT_SKEW_SECS,
+        rl.as_ref(),
+    ) {
         Ok(m) => println!(
             "Membership:   {} (serial {}, valid until unix {})",
             role_name(m.role),
@@ -255,9 +331,26 @@ pub fn status(paths: &Paths) -> Result<()> {
         Some(k) => println!("Private net:  pnet key {}", k.fingerprint()),
         None => println!("Private net:  none (membership checked after connecting)"),
     }
-    println!("Revocations:  {}", rl.map_or("none".to_owned(), |r| format!("version {}", r.version)));
-    println!("Bootstrap:    {}", if inv.bootstrap.is_empty() { "none".into() } else { inv.bootstrap.join(", ") });
-    println!("Admin:        {}", if paths.authority_key().exists() { "yes" } else { "no" });
+    println!(
+        "Revocations:  {}",
+        rl.map_or("none".to_owned(), |r| format!("version {}", r.version))
+    );
+    println!(
+        "Bootstrap:    {}",
+        if inv.bootstrap.is_empty() {
+            "none".into()
+        } else {
+            inv.bootstrap.join(", ")
+        }
+    );
+    println!(
+        "Admin:        {}",
+        if paths.authority_key().exists() {
+            "yes"
+        } else {
+            "no"
+        }
+    );
     Ok(())
 }
 
@@ -279,6 +372,15 @@ pub struct Network {
     pub public: bool,
 }
 
+impl std::fmt::Debug for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Network")
+            .field("public", &self.public)
+            .field("bootstrap", &self.bootstrap)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Resolve the network: `--public` or `net.public` selects the public
 /// network; otherwise the joined private swarm.
 pub fn resolve_network(paths: &Paths, cfg: &Config, public: bool) -> Result<Network> {
@@ -295,7 +397,11 @@ pub fn resolve_network(paths: &Paths, cfg: &Config, public: bool) -> Result<Netw
     };
     let me = node_key(paths)?;
     inv.verify_for(&me.public_key(), now(), CERT_SKEW_SECS)
-        .map_err(|e| anyhow::anyhow!("membership certificate is not valid: {e}; ask the admin for a new invite"))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "membership certificate is not valid: {e}; ask the admin for a new invite"
+            )
+        })?;
     let revs = revocations(paths)?;
     Ok(Network {
         bootstrap: inv.bootstrap.clone(),

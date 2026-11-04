@@ -106,7 +106,7 @@ impl Message for AuthRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthResponse {
     /// Tag 1: accepted; the responder's hello.
-    Ok(AuthHello),
+    Ok(Box<AuthHello>),
     /// Tag 255: refused.
     Error(ErrorMsg),
 }
@@ -129,7 +129,7 @@ impl Encode for AuthResponse {
 impl Decode for AuthResponse {
     fn decode(r: &mut Reader<'_>) -> WireResult<Self> {
         match r.u8()? {
-            1 => Ok(AuthResponse::Ok(AuthHello::decode(r)?)),
+            1 => Ok(AuthResponse::Ok(Box::new(AuthHello::decode(r)?))),
             255 => Ok(AuthResponse::Error(ErrorMsg::decode(r)?)),
             t => Err(WireError::UnknownVariant {
                 field: "auth_response.tag",

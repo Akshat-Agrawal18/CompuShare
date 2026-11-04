@@ -72,7 +72,11 @@ impl StopMatcher {
     /// hit (text from the stop sequence on is dropped).
     pub fn push(&mut self, text: &str) -> (String, bool) {
         self.buf.push_str(text);
-        let hit = self.stops.iter().filter_map(|s| self.buf.find(s.as_str())).min();
+        let hit = self
+            .stops
+            .iter()
+            .filter_map(|s| self.buf.find(s.as_str()))
+            .min();
         if let Some(at) = hit {
             let out = self.buf[..at].to_owned();
             self.buf.clear();

@@ -240,7 +240,7 @@ impl Manifest {
         if self.header_size < 24 || self.header_size > self.file_size {
             return Err("header_size out of range");
         }
-        if (self.header_size) % u64::from(self.alignment) != 0 {
+        if !self.header_size.is_multiple_of(u64::from(self.alignment)) {
             return Err("header_size not aligned");
         }
         let mut names = HashSet::new();
@@ -261,7 +261,7 @@ impl Manifest {
             if t.offset < prev_end {
                 return Err("tensors out of order or overlapping");
             }
-            if (t.offset - self.header_size) % u64::from(self.alignment) != 0 {
+            if !(t.offset - self.header_size).is_multiple_of(u64::from(self.alignment)) {
                 return Err("tensor not aligned");
             }
             let end = t.offset.checked_add(t.size).ok_or("tensor overflow")?;

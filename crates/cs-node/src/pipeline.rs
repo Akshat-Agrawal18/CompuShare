@@ -39,9 +39,11 @@ pub trait Transport: Send + Sync + 'static {
     /// Verified records for a model.
     async fn find_records(&self, manifest: ManifestId) -> Vec<RecordInfo>;
     /// Session request.
-    async fn session(&self, peer: PeerId, req: SessionRequest) -> Result<SessionResponse, NetError>;
+    async fn session(&self, peer: PeerId, req: SessionRequest)
+    -> Result<SessionResponse, NetError>;
     /// Forward request.
-    async fn forward(&self, peer: PeerId, req: ForwardRequest) -> Result<ForwardResponse, NetError>;
+    async fn forward(&self, peer: PeerId, req: ForwardRequest)
+    -> Result<ForwardResponse, NetError>;
 }
 
 #[async_trait]
@@ -49,10 +51,18 @@ impl Transport for NetHandle {
     async fn find_records(&self, manifest: ManifestId) -> Vec<RecordInfo> {
         NetHandle::find_records(self, manifest).await
     }
-    async fn session(&self, peer: PeerId, req: SessionRequest) -> Result<SessionResponse, NetError> {
+    async fn session(
+        &self,
+        peer: PeerId,
+        req: SessionRequest,
+    ) -> Result<SessionResponse, NetError> {
         NetHandle::session(self, peer, req).await
     }
-    async fn forward(&self, peer: PeerId, req: ForwardRequest) -> Result<ForwardResponse, NetError> {
+    async fn forward(
+        &self,
+        peer: PeerId,
+        req: ForwardRequest,
+    ) -> Result<ForwardResponse, NetError> {
         NetHandle::forward(self, peer, req).await
     }
 }
@@ -262,8 +272,18 @@ fn rel_diff(a: &Tensor, b: &Tensor) -> f32 {
 
 impl Pipeline {
     /// A pipeline over a head engine and a transport.
-    pub fn new(head: Arc<dyn HeadEngine>, net: Arc<dyn Transport>, stats: Arc<LocalStats>, cfg: PipelineConfig) -> Self {
-        Self { head, net, stats, cfg }
+    pub fn new(
+        head: Arc<dyn HeadEngine>,
+        net: Arc<dyn Transport>,
+        stats: Arc<LocalStats>,
+        cfg: PipelineConfig,
+    ) -> Self {
+        Self {
+            head,
+            net,
+            stats,
+            cfg,
+        }
     }
 
     /// The head engine.
@@ -293,7 +313,10 @@ impl Pipeline {
         params: &GenerateParams,
         tx: mpsc::Sender<GenEvent>,
     ) -> Result<GenSummary, PipelineError> {
-        let ids = self.head.tokenize(prompt, params.add_bos, params.parse_special).await?;
+        let ids = self
+            .head
+            .tokenize(prompt, params.add_bos, params.parse_special)
+            .await?;
         self.generate(ids, params, tx).await
     }
 
@@ -304,7 +327,10 @@ impl Pipeline {
         params: &GenerateParams,
         tx: mpsc::Sender<GenEvent>,
     ) -> Result<GenSummary, PipelineError> {
-        params.sampling.validate().map_err(PipelineError::InvalidParams)?;
+        params
+            .sampling
+            .validate()
+            .map_err(PipelineError::InvalidParams)?;
         if prompt.is_empty() {
             return Err(PipelineError::InvalidParams("empty prompt".into()));
         }
@@ -312,7 +338,10 @@ impl Pipeline {
         let limit = self.context_limit();
         let plen = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
         if plen >= limit {
-            return Err(PipelineError::ContextTooLong { prompt: plen, limit });
+            return Err(PipelineError::ContextTooLong {
+                prompt: plen,
+                limit,
+            });
         }
         let max_new = params.max_tokens.min(limit - plen).max(1);
         let mut run = Run {
@@ -342,7 +371,10 @@ impl Run<'_> {
     fn rows_per_request(&self) -> usize {
         let n_embd = self.p.head.info().n_embd.max(1) as usize;
         let by_bytes = MAX_FORWARD_TENSOR_BYTES / (n_embd * DType::F32.size());
-        (self.p.cfg.prefill_chunk as usize).min(by_bytes).min(MAX_N_TOKENS as usize).max(1)
+        (self.p.cfg.prefill_chunk as usize)
+            .min(by_bytes)
+            .min(MAX_N_TOKENS as usize)
+            .max(1)
     }
 
     async fn generate(
@@ -368,7 +400,8 @@ impl Run<'_> {
             hidden = Some(self.step(pos as u32, &ids, &tokens).await?);
             pos = end;
         }
-        let mut hidden = hidden.ok_or_else(|| PipelineError::InvalidParams("empty prompt".into()))?;
+        let mut hidden =
+            hidden.ok_or_else(|| PipelineError::InvalidParams("empty prompt".into()))?;
 
         let mut sampler = Sampler::new(params.sampling.clone());
         let mut utf8 = Utf8Stream::new();
@@ -422,7 +455,13 @@ impl Run<'_> {
             route: self
                 .hops
                 .iter()
-                .map(|h| (h.info.peer_id.to_string(), h.info.record.layers.start(), h.info.record.layers.end()))
+                .map(|h| {
+                    (
+                        h.info.peer_id.to_string(),
+                        h.info.record.layers.start(),
+                        h.info.record.layers.end(),
+                    )
+                })
                 .collect(),
         })
     }
@@ -439,7 +478,9 @@ impl Run<'_> {
     fn charge_failover(&mut self, why: &str) -> Result<(), PipelineError> {
         self.failovers += 1;
         if self.failovers > self.p.cfg.max_failovers {
-            return Err(PipelineError::Providers(format!("too many failovers (last: {why})")));
+            return Err(PipelineError::Providers(format!(
+                "too many failovers (last: {why})"
+            )));
         }
         Ok(())
     }
@@ -448,7 +489,12 @@ impl Run<'_> {
     async fn plan_and_open(&mut self) -> Result<(), PipelineError> {
         let mut refreshed = false;
         loop {
-            let plan = route::plan(&self.records, &self.route_request(), &self.p.stats, &self.p.cfg.route);
+            let plan = route::plan(
+                &self.records,
+                &self.route_request(),
+                &self.p.stats,
+                &self.p.cfg.route,
+            );
             let Some(plan) = plan else {
                 if !refreshed {
                     refreshed = true;
@@ -506,7 +552,9 @@ impl Run<'_> {
         };
         let t = self.p.cfg.step_timeout;
         match tokio::time::timeout(t, self.p.net.session(info.peer_id, req)).await {
-            Ok(Ok(SessionResponse::Opened { session_id, n_ctx, .. })) if n_ctx == self.n_ctx => {
+            Ok(Ok(SessionResponse::Opened {
+                session_id, n_ctx, ..
+            })) if n_ctx == self.n_ctx => {
                 self.opened.push((info.peer_id, session_id));
                 Ok(session_id)
             }
@@ -536,7 +584,10 @@ impl Run<'_> {
     }
 
     async fn close_session(&self, peer: PeerId, session_id: SessionId) {
-        let f = self.p.net.session(peer, SessionRequest::Close { session_id });
+        let f = self
+            .p
+            .net
+            .session(peer, SessionRequest::Close { session_id });
         let _ = tokio::time::timeout(Duration::from_secs(5), f).await;
     }
 
@@ -548,7 +599,12 @@ impl Run<'_> {
 
     /// Embed `ids` (at `pos`) and run them through the chain. `tokens` is
     /// every token so far, used to replay after a replan.
-    async fn step(&mut self, pos: u32, ids: &[i32], tokens: &[i32]) -> Result<Tensor, PipelineError> {
+    async fn step(
+        &mut self,
+        pos: u32,
+        ids: &[i32],
+        tokens: &[i32],
+    ) -> Result<Tensor, PipelineError> {
         let x = self.p.head.embed(ids).await?;
         loop {
             match self.run_chain(pos, x.clone()).await {
@@ -567,7 +623,11 @@ impl Run<'_> {
     }
 
     async fn replan_and_replay(&mut self, done: &[i32]) -> Result<(), PipelineError> {
-        let old: Vec<(PeerId, SessionId)> = self.hops.iter().map(|h| (h.info.peer_id, h.session)).collect();
+        let old: Vec<(PeerId, SessionId)> = self
+            .hops
+            .iter()
+            .map(|h| (h.info.peer_id, h.session))
+            .collect();
         for (p, s) in old {
             self.close_session(p, s).await;
         }
@@ -625,10 +685,11 @@ impl Run<'_> {
                     hop.step += 1;
                     hop.history.retain(|(p, _)| *p < pos);
                     hop.history.push((pos, x.clone()));
-                    if self.p.cfg.audit_rate > 0.0 && self.rng.next_f64() < self.p.cfg.audit_rate {
-                        if let Some(better) = self.audit(i, pos, &out).await {
-                            return Ok(better);
-                        }
+                    if self.p.cfg.audit_rate > 0.0
+                        && self.rng.next_f64() < self.p.cfg.audit_rate
+                        && let Some(better) = self.audit(i, pos, &out).await
+                    {
+                        return Ok(better);
                     }
                     return Ok(out);
                 }
@@ -649,21 +710,29 @@ impl Run<'_> {
         loop {
             let current = self.hops[i].info.clone();
             // An auditor in sync for this hop is the cheapest replacement.
-            if let Some(a) = self.auditors[i].take() {
-                if !self.exclude.contains(&a.info.peer_id) {
-                    let caught_up = self.hops[i].history.last().is_none_or(|(p, t)| a.len == p + t.n_tokens());
-                    if caught_up {
-                        let hop = &mut self.hops[i];
-                        hop.info = a.info;
-                        hop.session = a.session;
-                        hop.step = a.step;
-                        return Ok(());
-                    }
-                    self.auditors[i] = Some(a);
+            if let Some(a) = self.auditors[i].take()
+                && !self.exclude.contains(&a.info.peer_id)
+            {
+                let caught_up = self.hops[i]
+                    .history
+                    .last()
+                    .is_none_or(|(p, t)| a.len == p + t.n_tokens());
+                if caught_up {
+                    let hop = &mut self.hops[i];
+                    hop.info = a.info;
+                    hop.session = a.session;
+                    hop.step = a.step;
+                    return Ok(());
                 }
+                self.auditors[i] = Some(a);
             }
-            let Some(rep) = route::replacement(&self.records, &current, &self.route_request(), &self.p.stats, &self.p.cfg.route)
-            else {
+            let Some(rep) = route::replacement(
+                &self.records,
+                &current,
+                &self.route_request(),
+                &self.p.stats,
+                &self.p.cfg.route,
+            ) else {
                 return Err(HopError::Replan);
             };
             let session = match self.open_session(&rep).await {
@@ -716,16 +785,20 @@ impl Run<'_> {
     /// Returns a replacement output if the primary lost the audit.
     async fn audit(&mut self, i: usize, pos: u32, primary_out: &Tensor) -> Option<Tensor> {
         let primary = self.hops[i].info.clone();
-        if self.auditors[i]
-            .as_ref()
-            .is_some_and(|a| self.exclude.contains(&a.info.peer_id) || self.p.stats.is_distrusted(&a.info.peer_id))
+        if self.auditors[i].as_ref().is_some_and(|a| {
+            self.exclude.contains(&a.info.peer_id) || self.p.stats.is_distrusted(&a.info.peer_id)
+        }) && let Some(a) = self.auditors[i].take()
         {
-            if let Some(a) = self.auditors[i].take() {
-                self.close_session(a.info.peer_id, a.session).await;
-            }
+            self.close_session(a.info.peer_id, a.session).await;
         }
         if self.auditors[i].is_none() {
-            let rep = route::replacement(&self.records, &primary, &self.route_request(), &self.p.stats, &self.p.cfg.route)?;
+            let rep = route::replacement(
+                &self.records,
+                &primary,
+                &self.route_request(),
+                &self.p.stats,
+                &self.p.cfg.route,
+            )?;
             let session = self.open_session(&rep).await.ok()?;
             self.auditors[i] = Some(Auditor {
                 info: rep,
@@ -799,7 +872,14 @@ pub fn describe_route(route: &[(String, u32, u32)]) -> String {
     route
         .iter()
         .map(|(p, a, b)| {
-            let short: String = p.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+            let short: String = p
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             format!("…{short}[{a}..{b})")
         })
         .collect::<Vec<_>>()

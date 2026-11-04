@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use cs_engine_host::{Engine, EngineConfig, LoadMode, LoadParams, ModelInfo};
-use cs_models::{ChunkSource as _, Manifest, ModelStore, TensorSelection};
-use cs_net::{InboundHandler, Multiaddr, NetConfig, NetEvent, NetHandle, Network, RecordInfo, SwarmMode};
+use cs_models::{Manifest, ModelStore, TensorSelection};
+use cs_net::{
+    InboundHandler, Multiaddr, NetConfig, NetEvent, NetHandle, Network, RecordInfo, SwarmMode,
+};
 use cs_node::chat::ChatTemplate;
 use cs_node::chunks::ChunkServer;
 use cs_node::engine::{ProcessBlocks, ProcessHead};
@@ -45,15 +47,32 @@ pub struct NetRuntime {
     pub public: bool,
 }
 
+impl std::fmt::Debug for NetRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetRuntime")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
+    }
+}
+
 fn parse_addrs(v: &[String], what: &str) -> Result<Vec<Multiaddr>> {
     v.iter()
-        .map(|s| s.trim().parse::<Multiaddr>().with_context(|| format!("bad {what} address {s:?}")))
+        .map(|s| {
+            s.trim()
+                .parse::<Multiaddr>()
+                .with_context(|| format!("bad {what} address {s:?}"))
+        })
         .collect()
 }
 
 /// Start the network for this node and the background task that keeps the
 /// address file and the revocation list on disk up to date.
-pub async fn start_network(paths: &Paths, cfg: &mut Config, opts: &NetOpts, handler: Arc<dyn InboundHandler>) -> Result<NetRuntime> {
+pub async fn start_network(
+    paths: &Paths,
+    cfg: &mut Config,
+    opts: &NetOpts,
+    handler: Arc<dyn InboundHandler>,
+) -> Result<NetRuntime> {
     let key = swarm::node_key(paths)?;
     let netw = swarm::resolve_network(paths, cfg, opts.public)?;
     if netw.public {
@@ -80,14 +99,26 @@ pub async fn start_network(paths: &Paths, cfg: &mut Config, opts: &NetOpts, hand
     nc.relay_server = cfg.net.relay_server;
     // Private swarms are small and every member is authenticated, so all
     // members act as DHT servers.
-    nc.kad_server = if private { Some(true) } else { cfg.net.kad_server };
+    nc.kad_server = if private {
+        Some(true)
+    } else {
+        cfg.net.kad_server
+    };
     nc.cert_skew_secs = swarm::CERT_SKEW_SECS;
-    let net = Network::start(&key, nc, handler).await.context("starting the network")?;
-    let addrs = net.wait_listen_addrs(Duration::from_secs(10)).await.unwrap_or_default();
+    let net = Network::start(&key, nc, handler)
+        .await
+        .context("starting the network")?;
+    let addrs = net
+        .wait_listen_addrs(Duration::from_secs(10))
+        .await
+        .unwrap_or_default();
     write_addrs(paths, &net, &addrs);
     tokio::spawn(watch_events(paths.clone(), net.clone()));
     tracing::info!(peer_id = %net.local_peer_id(), public = netw.public, "network started");
-    Ok(NetRuntime { net, public: netw.public })
+    Ok(NetRuntime {
+        net,
+        public: netw.public,
+    })
 }
 
 fn write_addrs(paths: &Paths, net: &NetHandle, addrs: &[Multiaddr]) {
@@ -112,7 +143,9 @@ async fn watch_events(paths: Paths, net: NetHandle) {
                     write_addrs(&paths, &net, &a);
                 }
             }
-            Ok(NetEvent::PeerRejected { peer, reason }) => tracing::warn!(%peer, %reason, "peer rejected"),
+            Ok(NetEvent::PeerRejected { peer, reason }) => {
+                tracing::warn!(%peer, %reason, "peer rejected")
+            }
             Ok(NetEvent::PeerReady { peer, role }) => tracing::info!(%peer, ?role, "peer ready"),
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -130,8 +163,15 @@ pub fn engine_binary(cfg: &Config) -> Result<PathBuf> {
     if let Some(b) = std::env::var_os("CS_ENGINE_BIN") {
         return Ok(PathBuf::from(b));
     }
-    let name = if cfg!(windows) { "cs-engine.exe" } else { "cs-engine" };
-    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+    let name = if cfg!(windows) {
+        "cs-engine.exe"
+    } else {
+        "cs-engine"
+    };
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+    {
         let p = dir.join(name);
         if p.is_file() {
             return Ok(p);
@@ -149,11 +189,20 @@ pub fn engine_binary(cfg: &Config) -> Result<PathBuf> {
 }
 
 /// Spawn the engine and load a slice.
-pub async fn spawn_engine(cfg: &Config, mode: LoadMode, model: PathBuf, n_ctx_max: u32, max_sessions: u32, kv_budget_bytes: u64) -> Result<Engine> {
+pub async fn spawn_engine(
+    cfg: &Config,
+    mode: LoadMode,
+    model: PathBuf,
+    n_ctx_max: u32,
+    max_sessions: u32,
+    kv_budget_bytes: u64,
+) -> Result<Engine> {
     let bin = engine_binary(cfg)?;
     let mut ec = EngineConfig::new(&bin);
     ec.sandbox = cfg.engine.sandbox;
-    let mut e = Engine::spawn(ec).await.with_context(|| format!("starting {}", bin.display()))?;
+    let mut e = Engine::spawn(ec)
+        .await
+        .with_context(|| format!("starting {}", bin.display()))?;
     e.load(LoadParams {
         mode,
         n_ctx_max,
@@ -181,8 +230,12 @@ fn check_shape(info: Option<&ModelInfo>, m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-async fn build_slice(store: &Arc<ModelStore>, m: &Manifest, sel: &TensorSelection) -> Result<PathBuf> {
-    let (st, m, sel) = (store.clone(), m.clone(), sel.clone());
+async fn build_slice(
+    store: &Arc<ModelStore>,
+    m: &Manifest,
+    sel: &TensorSelection,
+) -> Result<PathBuf> {
+    let (st, m, sel) = (store.clone(), m.clone(), *sel);
     Ok(tokio::task::spawn_blocking(move || st.build_slice(&m, &sel)).await??)
 }
 
@@ -266,7 +319,13 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
     let range = match opts.layers {
         Some(r) => {
             if r.end() > m.arch.n_layer {
-                bail!("{} has {} layers; {}..{} is out of range", m.name, m.arch.n_layer, r.start(), r.end());
+                bail!(
+                    "{} has {} layers; {}..{} is out of range",
+                    m.name,
+                    m.arch.n_layer,
+                    r.start(),
+                    r.end()
+                );
             }
             r
         }
@@ -275,13 +334,26 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
                 // Give the DHT a moment to answer.
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let recs: Vec<_> = net.find_records(id).await.into_iter().map(|r| r.record).collect();
-            let blocks = opts.blocks.unwrap_or(m.arch.n_layer).clamp(1, m.arch.n_layer);
+            let recs: Vec<_> = net
+                .find_records(id)
+                .await
+                .into_iter()
+                .map(|r| r.record)
+                .collect();
+            let blocks = opts
+                .blocks
+                .unwrap_or(m.arch.n_layer)
+                .clamp(1, m.arch.n_layer);
             choose_range(m.arch.n_layer, blocks, &recs).context("cannot choose a layer range")?
         }
     };
     let sel = TensorSelection::Blocks(range);
-    println!("Serving layers {}..{} of {} ({id}).", range.start(), range.end(), m.name);
+    println!(
+        "Serving layers {}..{} of {} ({id}).",
+        range.start(),
+        range.end(),
+        m.name
+    );
     models::ensure(store.clone(), &m, &sel, Some(&net)).await?;
     let slice = build_slice(&store, &m, &sel).await?;
     let pc = &cfg.provider;
@@ -304,11 +376,19 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
     pcfg.max_sessions_per_peer = pc.max_sessions_per_peer.max(1);
     pcfg.total_ctx_budget = u64::from(pc.n_ctx_max) * u64::from(pcfg.max_sessions);
     pcfg.idle_timeout = Duration::from_secs(pc.idle_timeout_secs.max(5));
-    let svc = Arc::new(ProviderService::new(pcfg, Arc::new(blocks), Some(chunks)).map_err(|e| anyhow::anyhow!(e))?);
+    let svc = Arc::new(
+        ProviderService::new(pcfg, Arc::new(blocks), Some(chunks))
+            .map_err(|e| anyhow::anyhow!(e))?,
+    );
     slot.set(svc.clone());
     let key = swarm::node_key(paths)?;
     tokio::spawn(run_evictor(svc.clone()));
-    let announcer = tokio::spawn(run_announcer(svc.clone(), net.clone(), key.signing_key().clone(), ANNOUNCE_EVERY));
+    let announcer = tokio::spawn(run_announcer(
+        svc.clone(),
+        net.clone(),
+        key.signing_key().clone(),
+        ANNOUNCE_EVERY,
+    ));
     println!("Provider ready. Peer id {}.", net.local_peer_id());
     for a in net.listen_addrs().await.unwrap_or_default() {
         println!("  listening on {a}/p2p/{}", net.local_peer_id());
@@ -319,7 +399,10 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
     svc.shutdown(Duration::from_secs(10)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), announcer).await;
     let s = svc.metrics().snapshot();
-    println!("Served {} forward steps, {} tokens, {} sessions.", s.forwards_ok, s.tokens_processed, s.sessions_opened);
+    println!(
+        "Served {} forward steps, {} tokens, {} sessions.",
+        s.forwards_ok, s.tokens_processed, s.sessions_opened
+    );
     net.shutdown().await;
     Ok(())
 }
@@ -363,8 +446,21 @@ pub struct Consumer {
     pub stats: Arc<LocalStats>,
 }
 
+impl std::fmt::Debug for Consumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Consumer")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Set up the consumer side: network, local head engine, pipeline.
-pub async fn consumer(paths: &Paths, mut cfg: Config, model: Option<&str>, net_opts: &NetOpts) -> Result<Consumer> {
+pub async fn consumer(
+    paths: &Paths,
+    mut cfg: Config,
+    model: Option<&str>,
+    net_opts: &NetOpts,
+) -> Result<Consumer> {
     let (id, m) = models::resolve(paths, &cfg, model)?;
     let store = models::store(paths)?;
     let slot = HandlerSlot::new();
@@ -387,7 +483,11 @@ pub async fn consumer(paths: &Paths, mut cfg: Config, model: Option<&str>, net_o
         LocalStats::in_memory()
     }));
     let mut pc = PipelineConfig::new(id);
-    pc.audit_rate = cfg.consumer.audit_rate.unwrap_or(if rt.public { 0.05 } else { 0.0 }).clamp(0.0, 1.0);
+    pc.audit_rate = cfg
+        .consumer
+        .audit_rate
+        .unwrap_or(if rt.public { 0.05 } else { 0.0 })
+        .clamp(0.0, 1.0);
     pc.audit_tolerance = cfg.consumer.audit_tolerance;
     pc.max_context = max_ctx;
     let transport: Arc<dyn Transport> = Arc::new(net.clone());
@@ -399,7 +499,9 @@ pub async fn consumer(paths: &Paths, mut cfg: Config, model: Option<&str>, net_o
         .and_then(ChatTemplate::parse)
         .unwrap_or_else(|| ChatTemplate::detect(&m.name));
     if !wait_for_route(&net, &m, Duration::from_secs(20)).await {
-        tracing::warn!("the providers found so far do not cover every layer; requests may fail until more join");
+        tracing::warn!(
+            "the providers found so far do not cover every layer; requests may fail until more join"
+        );
     }
     Ok(Consumer {
         pipeline,

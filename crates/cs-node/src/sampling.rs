@@ -87,11 +87,13 @@ impl Rng {
 
     /// From the OS random source (falls back to the clock).
     pub fn from_entropy() -> Self {
-        let seed = crate::random_bytes::<8>().map(u64::from_le_bytes).unwrap_or_else(|_| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as u64)
-        });
+        let seed = crate::random_bytes::<8>()
+            .map(u64::from_le_bytes)
+            .unwrap_or_else(|_| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64)
+            });
         Self(seed)
     }
 
@@ -167,7 +169,9 @@ impl Sampler {
             return argmax(logits) as i32;
         }
         // Candidates sorted by logit, descending.
-        let mut idx: Vec<usize> = (0..logits.len()).filter(|&i| logits[i] > f32::NEG_INFINITY).collect();
+        let mut idx: Vec<usize> = (0..logits.len())
+            .filter(|&i| logits[i] > f32::NEG_INFINITY)
+            .collect();
         if idx.is_empty() {
             return argmax(logits) as i32;
         }
@@ -177,7 +181,10 @@ impl Sampler {
         }
         let t = f64::from(p.temperature);
         let maxl = f64::from(logits[idx[0]]);
-        let mut probs: Vec<f64> = idx.iter().map(|&i| ((f64::from(logits[i]) - maxl) / t).exp()).collect();
+        let mut probs: Vec<f64> = idx
+            .iter()
+            .map(|&i| ((f64::from(logits[i]) - maxl) / t).exp())
+            .collect();
         let sum: f64 = probs.iter().sum();
         for q in &mut probs {
             *q /= sum;
@@ -228,7 +235,10 @@ mod tests {
         // Token 1 was just generated: 3.0 / 2 = 1.5 < 2.9.
         assert_eq!(s.sample(&mut [0.1, 3.0, 2.9], &[1]), 2);
         // NaN never wins.
-        assert_eq!(Sampler::new(SamplingParams::greedy()).sample(&mut [f32::NAN, 1.0], &[]), 1);
+        assert_eq!(
+            Sampler::new(SamplingParams::greedy()).sample(&mut [f32::NAN, 1.0], &[]),
+            1
+        );
     }
 
     #[test]
@@ -245,11 +255,15 @@ mod tests {
         let logits = [5.0, 4.9, 4.8, -1.0];
         let a: Vec<i32> = {
             let mut s = Sampler::new(p.clone());
-            (0..50).map(|_| s.sample(&mut logits.clone(), &[])).collect()
+            (0..50)
+                .map(|_| s.sample(&mut logits.clone(), &[]))
+                .collect()
         };
         let b: Vec<i32> = {
             let mut s = Sampler::new(p.clone());
-            (0..50).map(|_| s.sample(&mut logits.clone(), &[])).collect()
+            (0..50)
+                .map(|_| s.sample(&mut logits.clone(), &[]))
+                .collect()
         };
         assert_eq!(a, b);
         assert!(a.iter().all(|t| *t == 0 || *t == 1), "top-k = 2");

@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use cs_identity::{KeyKind, Keypair, PublicKey};
 use cs_models::{
-    ChunkSource, DownloadConfig, Downloader, HttpSource, Manifest, ModelSource, ModelStore, PublisherKeyring,
-    SignedManifest, TensorSelection, build_manifest,
+    ChunkSource, DownloadConfig, Downloader, HttpSource, Manifest, ModelSource, ModelStore,
+    PublisherKeyring, SignedManifest, TensorSelection, build_manifest,
 };
 use cs_node::chunks::{LocalFileSource, PeerChunkSource};
 use cs_proto::{Encode, LayerRange, ManifestId};
@@ -53,15 +53,22 @@ pub fn list_verified(paths: &Paths) -> Result<Vec<(ManifestId, Manifest)>> {
     let dir = st.root().join("manifests");
     for e in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
         let p = e?.path();
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if p.extension().and_then(|e| e.to_str()) != Some("csm") {
             continue;
         }
-        let Some(id) = ManifestId::from_hex(stem) else { continue };
-        match st.load_manifest(&id).map_err(anyhow::Error::from).and_then(|m| {
-            let (_, man) = m.verify(&ring)?;
-            Ok(man.clone())
-        }) {
+        let Some(id) = ManifestId::from_hex(stem) else {
+            continue;
+        };
+        match st
+            .load_manifest(&id)
+            .map_err(anyhow::Error::from)
+            .and_then(|m| {
+                let (_, man) = m.verify(&ring)?;
+                Ok(man.clone())
+            }) {
             Ok(m) => out.push((id, m)),
             Err(e) => tracing::warn!(manifest = %id, error = %e, "skipping manifest"),
         }
@@ -74,12 +81,15 @@ pub fn list_verified(paths: &Paths) -> Result<Vec<(ManifestId, Manifest)>> {
 /// `.csm` file (imported if it verifies). Falls back to the config default
 /// or the only model.
 pub fn resolve(paths: &Paths, cfg: &Config, model: Option<&str>) -> Result<(ManifestId, Manifest)> {
-    let r = model.map(str::to_owned).or_else(|| cfg.default_model.clone());
-    if let Some(r) = &r {
-        if r.ends_with(".csm") && Path::new(r).exists() {
-            let (id, m) = import_manifest(paths, Path::new(r))?;
-            return Ok((id, m));
-        }
+    let r = model
+        .map(str::to_owned)
+        .or_else(|| cfg.default_model.clone());
+    if let Some(r) = &r
+        && r.ends_with(".csm")
+        && Path::new(r).exists()
+    {
+        let (id, m) = import_manifest(paths, Path::new(r))?;
+        return Ok((id, m));
     }
     let all = list_verified(paths)?;
     let Some(r) = r else {
@@ -104,9 +114,12 @@ fn import_manifest(paths: &Paths, p: &Path) -> Result<(ManifestId, Manifest)> {
     let b = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
     let sm = SignedManifest::decode_bytes(&b)?;
     let ring = keyring(paths)?;
-    let (id, m) = sm
-        .verify(&ring)
-        .with_context(|| format!("{}: trust its publisher with `compushare models trust <name> <key>`", p.display()))?;
+    let (id, m) = sm.verify(&ring).with_context(|| {
+        format!(
+            "{}: trust its publisher with `compushare models trust <name> <key>`",
+            p.display()
+        )
+    })?;
     let m = m.clone();
     store(paths)?.save_manifest(&sm)?;
     Ok((id, m))
@@ -126,13 +139,27 @@ fn whole(m: &Manifest) -> Result<Vec<TensorSelection>> {
 
 /// `models add <file>`: a GGUF (manifest built and signed with the local
 /// publisher key, blobs imported) or a signed `.csm`.
-pub async fn add(paths: &Paths, file: &Path, name: Option<String>, url: Option<String>, revision: Option<String>) -> Result<ManifestId> {
+pub async fn add(
+    paths: &Paths,
+    file: &Path,
+    name: Option<String>,
+    url: Option<String>,
+    revision: Option<String>,
+) -> Result<ManifestId> {
     if file.extension().and_then(|e| e.to_str()) == Some("csm") {
         let (id, m) = import_manifest(paths, file)?;
-        println!("Added manifest {} ({id}). Model data is fetched when needed.", m.name);
+        println!(
+            "Added manifest {} ({id}). Model data is fetched when needed.",
+            m.name
+        );
         return Ok(id);
     }
-    let name = name.unwrap_or_else(|| file.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_owned());
+    let name = name.unwrap_or_else(|| {
+        file.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_owned()
+    });
     let manifest = {
         let f = file.to_path_buf();
         let src = parse_source(url, revision);
@@ -156,13 +183,24 @@ pub async fn add(paths: &Paths, file: &Path, name: Option<String>, url: Option<S
 }
 
 /// `models sign`: write a signed manifest without importing data.
-pub fn sign(paths: &Paths, file: &Path, name: &str, url: Option<String>, revision: Option<String>, out: &Path) -> Result<()> {
+pub fn sign(
+    paths: &Paths,
+    file: &Path,
+    name: &str,
+    url: Option<String>,
+    revision: Option<String>,
+    out: &Path,
+) -> Result<()> {
     let m = build_manifest(file, name, parse_source(url, revision))?;
     let key = publisher(paths)?;
     let id = m.id();
     let sm = m.sign(&key)?;
     cs_node::stats::write_atomic(out, &sm.to_bytes(), false)?;
-    println!("Wrote {} ({id}), publisher key {}.", out.display(), key.public_key());
+    println!(
+        "Wrote {} ({id}), publisher key {}.",
+        out.display(),
+        key.public_key()
+    );
     Ok(())
 }
 
@@ -207,9 +245,14 @@ pub fn list(paths: &Paths) -> Result<()> {
     }
     for (id, m) in all {
         let full = LayerRange::new(0, m.arch.n_layer)
-            .map(|r| st.has_selection(&m, &TensorSelection::Blocks(r)).unwrap_or(false))
+            .map(|r| {
+                st.has_selection(&m, &TensorSelection::Blocks(r))
+                    .unwrap_or(false)
+            })
             .unwrap_or(false);
-        let head = st.has_selection(&m, &TensorSelection::Head).unwrap_or(false);
+        let head = st
+            .has_selection(&m, &TensorSelection::Head)
+            .unwrap_or(false);
         println!(
             "{id}  {}  {} layers  n_embd {}  data: {}",
             m.name,
@@ -228,13 +271,25 @@ pub fn list(paths: &Paths) -> Result<()> {
 
 /// Make sure the store has `sel`, downloading from the manifest's HTTPS
 /// source and from peers. Every blob is verified against the manifest.
-pub async fn ensure(store: Arc<ModelStore>, m: &Manifest, sel: &TensorSelection, net: Option<&cs_net::NetHandle>) -> Result<()> {
+pub async fn ensure(
+    store: Arc<ModelStore>,
+    m: &Manifest,
+    sel: &TensorSelection,
+    net: Option<&cs_net::NetHandle>,
+) -> Result<()> {
     if store.has_selection(m, sel)? {
         return Ok(());
     }
     let mut sources: Vec<Arc<dyn ChunkSource>> = Vec::new();
     if let Some(n) = net {
-        let mut peers: Vec<cs_net::PeerId> = n.find_records(m.id()).await.into_iter().map(|r| r.peer_id).collect();
+        // Data is missing: give the network a moment to connect first.
+        crate::node::wait_for_peers(n, Duration::from_secs(30)).await;
+        let mut peers: Vec<cs_net::PeerId> = n
+            .find_records(m.id())
+            .await
+            .into_iter()
+            .map(|r| r.peer_id)
+            .collect();
         for (p, _) in n.ready_peers().await.unwrap_or_default() {
             if !peers.contains(&p) {
                 peers.push(p);
@@ -245,7 +300,11 @@ pub async fn ensure(store: Arc<ModelStore>, m: &Manifest, sel: &TensorSelection,
         }
     }
     if m.source.url.starts_with("https://") {
-        sources.push(Arc::new(HttpSource::new(&m.source.url, Duration::from_secs(60), false)?));
+        sources.push(Arc::new(HttpSource::new(
+            &m.source.url,
+            Duration::from_secs(60),
+            false,
+        )?));
     }
     if sources.is_empty() {
         bail!(
@@ -256,6 +315,10 @@ pub async fn ensure(store: Arc<ModelStore>, m: &Manifest, sel: &TensorSelection,
     tracing::info!(selection = %sel.label(), sources = sources.len(), "downloading model data");
     let d = Downloader::new(store, sources, DownloadConfig::default())?;
     let rep = d.fetch(m, sel).await?;
-    tracing::info!(downloaded = rep.downloaded, bytes = rep.bytes_received, "model data ready");
+    tracing::info!(
+        downloaded = rep.downloaded,
+        bytes = rep.bytes_received,
+        "model data ready"
+    );
     Ok(())
 }

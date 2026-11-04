@@ -40,7 +40,11 @@ impl ChunkServer {
 
     /// Answer one request.
     pub async fn serve(&self, req: &ChunkRequest) -> ChunkResponse {
-        let m = self.manifests.read().ok().and_then(|g| g.get(&req.manifest_id).cloned());
+        let m = self
+            .manifests
+            .read()
+            .ok()
+            .and_then(|g| g.get(&req.manifest_id).cloned());
         let Some(m) = m else {
             return ChunkResponse::Error(ErrorMsg::new(ErrorCode::NotFound, "manifest not served"));
         };
@@ -48,7 +52,12 @@ impl ChunkServer {
             ChunkTarget::Header => (m.header_blake3, m.header_size),
             ChunkTarget::Tensor(name) => match m.tensor(name) {
                 Some(t) => (t.blake3, t.size),
-                None => return ChunkResponse::Error(ErrorMsg::new(ErrorCode::NotFound, "no such tensor")),
+                None => {
+                    return ChunkResponse::Error(ErrorMsg::new(
+                        ErrorCode::NotFound,
+                        "no such tensor",
+                    ));
+                }
             },
         };
         if !self.store.has_blob(&hash, size) {
@@ -56,7 +65,8 @@ impl ChunkServer {
         }
         let store = self.store.clone();
         let (off, len) = (req.offset, req.len);
-        let r = tokio::task::spawn_blocking(move || store.read_blob_range(&hash, size, off, len)).await;
+        let r =
+            tokio::task::spawn_blocking(move || store.read_blob_range(&hash, size, off, len)).await;
         match r {
             Ok(Ok(data)) => ChunkResponse::Data(data),
             Ok(Err(cs_models::ModelError::Range)) => {
@@ -103,8 +113,12 @@ impl ChunkSource for PeerChunkSource {
                     ChunkResponse::Data(d) => Ok(d),
                     ChunkResponse::Error(_) => Err(SourceError::Misbehaved("unreachable".into())),
                 },
-                Ok(ChunkResponse::Data(_)) => Err(SourceError::Misbehaved("wrong chunk length".into())),
-                Ok(ChunkResponse::Error(e)) if e.code == ErrorCode::NotFound => Err(SourceError::NotAvailable(e.message)),
+                Ok(ChunkResponse::Data(_)) => {
+                    Err(SourceError::Misbehaved("wrong chunk length".into()))
+                }
+                Ok(ChunkResponse::Error(e)) if e.code == ErrorCode::NotFound => {
+                    Err(SourceError::NotAvailable(e.message))
+                }
                 Ok(ChunkResponse::Error(e)) => Err(SourceError::Transient(e.to_string())),
                 Err(e) => Err(SourceError::Transient(e.to_string())),
             }

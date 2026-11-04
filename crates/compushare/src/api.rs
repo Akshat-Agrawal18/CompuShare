@@ -18,7 +18,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use cs_node::chat::{ChatMessage, ChatTemplate};
-use cs_node::pipeline::{FinishReason, GenEvent, GenSummary, GenerateParams, Pipeline, PipelineError};
+use cs_node::pipeline::{
+    FinishReason, GenEvent, GenSummary, GenerateParams, Pipeline, PipelineError,
+};
 use cs_node::sampling::SamplingParams;
 use cs_node::stats::LocalStats;
 use futures::Stream;
@@ -52,6 +54,14 @@ pub struct ApiState {
     pub stats: Arc<LocalStats>,
 }
 
+impl std::fmt::Debug for ApiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiState")
+            .field("model_name", &self.model_name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Build the router.
 pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
@@ -64,17 +74,31 @@ pub fn router(state: Arc<ApiState>) -> Router {
 }
 
 /// Serve on `127.0.0.1:port` until `shutdown` resolves.
-pub async fn serve(state: Arc<ApiState>, port: u16, shutdown: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+pub async fn serve(
+    state: Arc<ApiState>,
+    port: u16,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
-    println!("OpenAI-compatible API on http://{} (Bearer token in the api token file).", listener.local_addr()?);
-    axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    println!(
+        "OpenAI-compatible API on http://{} (Bearer token in the api token file).",
+        listener.local_addr()?
+    );
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }
 
 /// Constant-time token check.
 pub fn token_ok(headers: &HeaderMap, token: &str) -> bool {
-    let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+    let Some(v) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let Some(given) = v.strip_prefix("Bearer ").map(str::trim) else {
@@ -87,7 +111,20 @@ async fn auth(State(s): State<Arc<ApiState>>, req: Request, next: Next) -> Respo
     if token_ok(req.headers(), &s.token) {
         next.run(req).await
     } else {
-        err(StatusCode::UNAUTHORIZED, "invalid_api_key", "missing or wrong bearer token")
+        err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_api_key",
+            "missing or wrong bearer token",
+        )
+    }
+}
+
+/// A request error, rendered as an OpenAI-style error body.
+struct ApiError(StatusCode, &'static str, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        err(self.0, self.1, &self.2)
     }
 }
 
@@ -152,7 +189,10 @@ fn content_text(v: &Value) -> Result<String, String> {
         Value::Array(parts) => {
             let mut out = String::new();
             for p in parts {
-                match (p.get("type").and_then(Value::as_str), p.get("text").and_then(Value::as_str)) {
+                match (
+                    p.get("type").and_then(Value::as_str),
+                    p.get("text").and_then(Value::as_str),
+                ) {
                     (Some("text"), Some(t)) => out.push_str(t),
                     _ => return Err("only text content parts are supported".into()),
                 }
@@ -169,27 +209,41 @@ fn stops(v: &Option<Value>) -> Result<Vec<String>, String> {
         Some(Value::String(s)) => Ok(vec![s.clone()]),
         Some(Value::Array(a)) if a.len() <= 8 => a
             .iter()
-            .map(|x| x.as_str().map(str::to_owned).ok_or_else(|| "stop must be strings".to_owned()))
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "stop must be strings".to_owned())
+            })
             .collect(),
         _ => Err("stop must be a string or up to 8 strings".into()),
     }
 }
 
 impl ApiState {
-    fn check_model(&self, m: &Option<String>) -> Result<(), Response> {
+    fn check_model(&self, m: &Option<String>) -> Result<(), ApiError> {
         match m {
             None => Ok(()),
-            Some(m) if *m == self.model_name || (m.len() >= 8 && self.model_id.starts_with(&m.to_ascii_lowercase())) => Ok(()),
-            Some(m) => Err(err(
+            Some(m)
+                if *m == self.model_name
+                    || (m.len() >= 8 && self.model_id.starts_with(&m.to_ascii_lowercase())) =>
+            {
+                Ok(())
+            }
+            Some(m) => Err(ApiError(
                 StatusCode::NOT_FOUND,
                 "model_not_found",
-                &format!("model {m:?} is not served here; see /v1/models"),
+                format!("model {m:?} is not served here; see /v1/models"),
             )),
         }
     }
 
-    fn params(&self, c: &CommonParams, extra_stops: Vec<String>, parse_special: bool) -> Result<GenerateParams, Response> {
-        let bad = |m: String| err(StatusCode::BAD_REQUEST, "invalid_request_error", &m);
+    fn params(
+        &self,
+        c: &CommonParams,
+        extra_stops: Vec<String>,
+        parse_special: bool,
+    ) -> Result<GenerateParams, ApiError> {
+        let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error", m);
         if c.n.is_some_and(|n| n != 1) {
             return Err(bad("only n = 1 is supported".into()));
         }
@@ -215,7 +269,10 @@ impl ApiState {
         stop.extend(extra_stops);
         let max_tokens = c.max_completion_tokens.or(c.max_tokens).unwrap_or(256);
         if max_tokens == 0 || max_tokens > self.pipeline.context_limit() {
-            return Err(bad(format!("max_tokens must be 1..={}", self.pipeline.context_limit())));
+            return Err(bad(format!(
+                "max_tokens must be 1..={}",
+                self.pipeline.context_limit()
+            )));
         }
         Ok(GenerateParams {
             max_tokens,
@@ -227,54 +284,99 @@ impl ApiState {
     }
 }
 
-async fn chat_completions(State(s): State<Arc<ApiState>>, body: Result<axum::Json<ChatBody>, axum::extract::rejection::JsonRejection>) -> Response {
+async fn chat_completions(
+    State(s): State<Arc<ApiState>>,
+    body: Result<axum::Json<ChatBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
     let axum::Json(b) = match body {
         Ok(b) => b,
-        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_request_error", &e.body_text()),
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &e.body_text(),
+            );
+        }
     };
     if let Err(r) = s.check_model(&b.common.model) {
-        return r;
+        return r.into_response();
     }
     let mut msgs = Vec::with_capacity(b.messages.len());
     for m in &b.messages {
-        if !matches!(m.role.as_str(), "system" | "user" | "assistant" | "developer") {
-            return err(StatusCode::BAD_REQUEST, "invalid_request_error", &format!("unsupported role {:?}", m.role));
+        if !matches!(
+            m.role.as_str(),
+            "system" | "user" | "assistant" | "developer"
+        ) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("unsupported role {:?}", m.role),
+            );
         }
         match content_text(&m.content) {
             Ok(c) => msgs.push(ChatMessage {
-                role: if m.role == "developer" { "system".into() } else { m.role.clone() },
+                role: if m.role == "developer" {
+                    "system".into()
+                } else {
+                    m.role.clone()
+                },
                 content: c,
             }),
             Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
         }
     }
     if msgs.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "invalid_request_error", "messages is empty");
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "messages is empty",
+        );
     }
     let prompt = s.template.render(&msgs);
-    let params = match s.params(&b.common, s.template.stops(), s.template.uses_special_tokens()) {
+    let params = match s.params(
+        &b.common,
+        s.template.stops(),
+        s.template.uses_special_tokens(),
+    ) {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
     run(s, prompt, params, b.common.stream, true).await
 }
 
-async fn completions(State(s): State<Arc<ApiState>>, body: Result<axum::Json<CompletionBody>, axum::extract::rejection::JsonRejection>) -> Response {
+async fn completions(
+    State(s): State<Arc<ApiState>>,
+    body: Result<axum::Json<CompletionBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
     let axum::Json(b) = match body {
         Ok(b) => b,
-        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_request_error", &e.body_text()),
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &e.body_text(),
+            );
+        }
     };
     if let Err(r) = s.check_model(&b.common.model) {
-        return r;
+        return r.into_response();
     }
     let prompt = match &b.prompt {
         Value::String(p) => p.clone(),
-        Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or_default().to_owned(),
-        _ => return err(StatusCode::BAD_REQUEST, "invalid_request_error", "prompt must be one string"),
+        Value::Array(a) if a.len() == 1 && a[0].is_string() => {
+            a[0].as_str().unwrap_or_default().to_owned()
+        }
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "prompt must be one string",
+            );
+        }
     };
     let params = match s.params(&b.common, Vec::new(), false) {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
     run(s, prompt, params, b.common.stream, false).await
 }
@@ -293,13 +395,22 @@ fn finish_str(f: FinishReason) -> &'static str {
 
 fn pipeline_status(e: &PipelineError) -> (StatusCode, &'static str) {
     match e {
-        PipelineError::ContextTooLong { .. } | PipelineError::InvalidParams(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
-        PipelineError::NoRoute(_) | PipelineError::Providers(_) => (StatusCode::SERVICE_UNAVAILABLE, "providers_unavailable"),
+        PipelineError::ContextTooLong { .. } | PipelineError::InvalidParams(_) => {
+            (StatusCode::BAD_REQUEST, "invalid_request_error")
+        }
+        PipelineError::NoRoute(_) | PipelineError::Providers(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "providers_unavailable")
+        }
         PipelineError::Engine(_) => (StatusCode::INTERNAL_SERVER_ERROR, "engine_error"),
     }
 }
 
-fn start(s: Arc<ApiState>, prompt: String, params: GenerateParams, permit: tokio::sync::OwnedSemaphorePermit) -> mpsc::Receiver<Out> {
+fn start(
+    s: Arc<ApiState>,
+    prompt: String,
+    params: GenerateParams,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> mpsc::Receiver<Out> {
     let (out_tx, out_rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let _permit = permit;
@@ -323,12 +434,28 @@ fn start(s: Arc<ApiState>, prompt: String, params: GenerateParams, permit: tokio
     out_rx
 }
 
-async fn run(s: Arc<ApiState>, prompt: String, params: GenerateParams, stream: bool, chat: bool) -> Response {
+async fn run(
+    s: Arc<ApiState>,
+    prompt: String,
+    params: GenerateParams,
+    stream: bool,
+    chat: bool,
+) -> Response {
     let permit = match tokio::time::timeout(QUEUE_WAIT, s.slots.clone().acquire_owned()).await {
         Ok(Ok(p)) => p,
-        _ => return err(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "all generation slots are busy"),
+        _ => {
+            return err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                "all generation slots are busy",
+            );
+        }
     };
-    let id = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, hex::encode(cs_identity_random()));
+    let id = format!(
+        "{}-{}",
+        if chat { "chatcmpl" } else { "cmpl" },
+        hex::encode(cs_identity_random())
+    );
     let created = cs_net::unix_now();
     let model = s.model_name.clone();
     let rx = start(s, prompt, params, permit);
@@ -343,7 +470,13 @@ async fn run(s: Arc<ApiState>, prompt: String, params: GenerateParams, stream: b
         match rx.recv().await {
             Some(Out::Text(t)) => text.push_str(&t),
             Some(Out::Done(r)) => break r,
-            None => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "generation stopped"),
+            None => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "generation stopped",
+                );
+            }
         }
     };
     let sum = match summary {
@@ -382,9 +515,19 @@ fn cs_identity_random() -> [u8; 12] {
     b
 }
 
-fn sse_stream(rx: mpsc::Receiver<Out>, id: String, created: u64, model: String, chat: bool) -> impl Stream<Item = Result<Event, Infallible>> {
+fn sse_stream(
+    rx: mpsc::Receiver<Out>,
+    id: String,
+    created: u64,
+    model: String,
+    chat: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> {
     use futures::StreamExt;
-    let object = if chat { "chat.completion.chunk" } else { "text_completion" };
+    let object = if chat {
+        "chat.completion.chunk"
+    } else {
+        "text_completion"
+    };
     let mut first = chat;
     let chunk = move |delta: Option<&str>, finish: Option<&str>, first: bool| -> Value {
         let choice = if chat {
@@ -410,13 +553,16 @@ fn sse_stream(rx: mpsc::Receiver<Out>, id: String, created: u64, model: String, 
                     vec![Event::default().data(v.to_string())]
                 }
                 Out::Done(Ok(sum)) => vec![
-                    Event::default().data(chunk(None, Some(finish_str(sum.finish)), first).to_string()),
+                    Event::default()
+                        .data(chunk(None, Some(finish_str(sum.finish)), first).to_string()),
                     Event::default().data("[DONE]"),
                 ],
                 Out::Done(Err(e)) => {
                     let (_, k) = pipeline_status(&e);
                     vec![
-                        Event::default().data(json!({"error": {"message": e.to_string(), "type": k}}).to_string()),
+                        Event::default().data(
+                            json!({"error": {"message": e.to_string(), "type": k}}).to_string(),
+                        ),
                         Event::default().data("[DONE]"),
                     ]
                 }
@@ -446,7 +592,11 @@ mod tests {
     #[test]
     fn content_and_stops() {
         assert_eq!(content_text(&json!("hi")).unwrap(), "hi");
-        assert_eq!(content_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])).unwrap(), "ab");
+        assert_eq!(
+            content_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]))
+                .unwrap(),
+            "ab"
+        );
         assert!(content_text(&json!([{"type": "image_url"}])).is_err());
         assert_eq!(stops(&Some(json!("x"))).unwrap(), vec!["x"]);
         assert!(stops(&Some(json!([1]))).is_err());

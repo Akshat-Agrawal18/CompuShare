@@ -84,7 +84,10 @@ mod tests {
     #[test]
     fn fills_gaps_aligned_to_existing_boundaries() {
         assert_eq!(choose_range(32, 8, &[rec(0, 8)]), r(8, 16));
-        assert_eq!(choose_range(32, 8, &[rec(0, 8), rec(8, 16), rec(16, 24)]), r(24, 32));
+        assert_eq!(
+            choose_range(32, 8, &[rec(0, 8), rec(8, 16), rec(16, 24)]),
+            r(24, 32)
+        );
         // A gap in the middle.
         assert_eq!(choose_range(32, 8, &[rec(0, 8), rec(16, 32)]), r(8, 16));
         // Everything covered once: add redundancy where coverage is lowest.

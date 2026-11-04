@@ -51,7 +51,11 @@ impl PeerStats {
         let base = self.latency_ewma_ms.unwrap_or(default_ms);
         // Penalise unreliable peers by their failure ratio.
         let total = (self.successes + self.failures) as f64;
-        let fail_ratio = if total > 0.0 { self.failures as f64 / total } else { 0.0 };
+        let fail_ratio = if total > 0.0 {
+            self.failures as f64 / total
+        } else {
+            0.0
+        };
         base * (1.0 + 4.0 * fail_ratio)
     }
 }
@@ -205,7 +209,10 @@ pub fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tag = crate::random_bytes::<6>().map_err(|e| std::io::Error::other(e.to_string()))?;
-    let tmp = dir.join(format!(".{name}.tmp.{}", tag.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    let tmp = dir.join(format!(
+        ".{name}.tmp.{}",
+        tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ));
     let res = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -254,7 +261,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let s2 = LocalStats::load(&p).unwrap();
         assert!(s2.is_distrusted(&a));

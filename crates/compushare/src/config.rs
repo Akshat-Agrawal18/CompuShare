@@ -283,7 +283,11 @@ pub fn read_private(p: &Path) -> Result<zeroize::Zeroizing<String>> {
             .permissions()
             .mode();
         if mode & 0o077 != 0 {
-            bail!("{} has mode {:o}; run chmod 600 on it", p.display(), mode & 0o777);
+            bail!(
+                "{} has mode {:o}; run chmod 600 on it",
+                p.display(),
+                mode & 0o777
+            );
         }
     }
     let s = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;

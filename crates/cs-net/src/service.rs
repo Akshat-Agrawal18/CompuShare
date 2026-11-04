@@ -115,6 +115,9 @@ enum Proto {
 
 type Reply<T> = oneshot::Sender<Result<T, NetError>>;
 
+/// A pending DHT provider lookup: peers found so far and where to send them.
+type ProviderQuery = (HashSet<PeerId>, Option<oneshot::Sender<HashSet<PeerId>>>);
+
 enum Command {
     Ready {
         peer: PeerId,
@@ -551,7 +554,7 @@ struct State {
     out_chunk: HashMap<OutboundRequestId, Reply<ChunkResponse>>,
     out_announce: HashMap<OutboundRequestId, (PeerId, Option<Reply<usize>>)>,
     waiters: HashMap<PeerId, Vec<Reply<()>>>,
-    provider_queries: HashMap<QueryId, (HashSet<PeerId>, Option<oneshot::Sender<HashSet<PeerId>>>)>,
+    provider_queries: HashMap<QueryId, ProviderQuery>,
     blocked_until: HashMap<PeerId, Instant>,
     replies_tx: mpsc::Sender<InboundReply>,
     events: broadcast::Sender<NetEvent>,
@@ -826,10 +829,10 @@ impl State {
                     to_drop.push(*p);
                 }
                 AuthState::Member(m) => {
-                    if let Some(g) = &self.gate {
-                        if !g.still_valid(m, unix) {
-                            to_reject.push((*p, "membership expired or revoked".to_owned()));
-                        }
+                    if let Some(g) = &self.gate
+                        && !g.still_valid(m, unix)
+                    {
+                        to_reject.push((*p, "membership expired or revoked".to_owned()));
                     }
                 }
                 _ => {}
@@ -1085,14 +1088,14 @@ impl State {
                 error,
                 ..
             } => {
-                if !self.swarm.is_connected(&p) {
-                    if let Some(ws) = self.waiters.remove(&p) {
-                        for w in ws {
-                            let _ = w.send(Err(NetError::Dial {
-                                peer: p.to_string(),
-                                reason: error.to_string(),
-                            }));
-                        }
+                if !self.swarm.is_connected(&p)
+                    && let Some(ws) = self.waiters.remove(&p)
+                {
+                    for w in ws {
+                        let _ = w.send(Err(NetError::Dial {
+                            peer: p.to_string(),
+                            reason: error.to_string(),
+                        }));
                     }
                 }
             }
@@ -1231,7 +1234,7 @@ impl State {
                             Ok(m) => {
                                 self.peer_verified(peer, m);
                                 match &self.gate {
-                                    Some(g) => AuthResponse::Ok(g.own_hello().clone()),
+                                    Some(g) => AuthResponse::Ok(Box::new(g.own_hello().clone())),
                                     None => AuthResponse::Error(ErrorMsg::new(
                                         ErrorCode::Internal,
                                         "no gate",
@@ -1598,10 +1601,8 @@ impl State {
                 request: kad::InboundRequest::AddProvider { record: Some(rec) },
             } => {
                 let ok = !self.is_private() || self.peer_ready(&rec.provider);
-                if ok {
-                    if let Err(e) = self.swarm.behaviour_mut().kad.store_mut().add_provider(rec) {
-                        tracing::debug!(error = %e, "provider record not stored");
-                    }
+                if ok && let Err(e) = self.swarm.behaviour_mut().kad.store_mut().add_provider(rec) {
+                    tracing::debug!(error = %e, "provider record not stored");
                 }
             }
             _ => {}

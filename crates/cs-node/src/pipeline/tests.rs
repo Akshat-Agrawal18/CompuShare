@@ -33,10 +33,17 @@ impl HeadEngine for FakeHead {
         Ok(text.bytes().map(|b| i32::from(b) + 3).collect())
     }
     async fn detokenize(&self, ids: &[i32]) -> Result<Vec<u8>, EngineFailure> {
-        Ok(ids.iter().map(|t| format!("<{t}>")).collect::<String>().into_bytes())
+        Ok(ids
+            .iter()
+            .map(|t| format!("<{t}>"))
+            .collect::<String>()
+            .into_bytes())
     }
     async fn embed(&self, ids: &[i32]) -> Result<Tensor, EngineFailure> {
-        let v: Vec<f32> = ids.iter().flat_map(|t| vec![*t as f32; N_EMBD as usize]).collect();
+        let v: Vec<f32> = ids
+            .iter()
+            .flat_map(|t| vec![*t as f32; N_EMBD as usize])
+            .collect();
         Ok(Tensor::from_f32(ids.len() as u32, N_EMBD, &v).unwrap())
     }
     async fn logits_last(&self, h: &Tensor) -> Result<Vec<f32>, EngineFailure> {
@@ -114,7 +121,11 @@ impl Transport for FakeNet {
             .collect()
     }
 
-    async fn session(&self, peer: PeerId, req: SessionRequest) -> Result<SessionResponse, NetError> {
+    async fn session(
+        &self,
+        peer: PeerId,
+        req: SessionRequest,
+    ) -> Result<SessionResponse, NetError> {
         let p = &self.provs[&peer];
         Ok(match req {
             SessionRequest::Open { n_ctx, layers, .. } => {
@@ -134,17 +145,24 @@ impl Transport for FakeNet {
         })
     }
 
-    async fn forward(&self, peer: PeerId, req: ForwardRequest) -> Result<ForwardResponse, NetError> {
+    async fn forward(
+        &self,
+        peer: PeerId,
+        req: ForwardRequest,
+    ) -> Result<ForwardResponse, NetError> {
         let p = &self.provs[&peer];
         let n = p.calls.fetch_add(1, Ordering::SeqCst);
-        if let Behave::DieAfter(k) = p.behave {
-            if n >= k {
-                return Err(NetError::Timeout(peer));
-            }
+        if let Behave::DieAfter(k) = p.behave
+            && n >= k
+        {
+            return Err(NetError::Timeout(peer));
         }
         let mut s = p.sessions.lock().unwrap();
         let Some((step, len)) = s.get_mut(&req.session_id) else {
-            return Ok(ForwardResponse::Error(ErrorMsg::new(ErrorCode::NotFound, "no session")));
+            return Ok(ForwardResponse::Error(ErrorMsg::new(
+                ErrorCode::NotFound,
+                "no session",
+            )));
         };
         assert_eq!(*step, req.step, "steps must be consecutive");
         assert!(req.pos <= *len, "pos {} beyond len {}", req.pos, len);
@@ -164,7 +182,10 @@ fn pipeline(net: Arc<FakeNet>, audit: f64) -> (Pipeline, Arc<LocalStats>) {
     let mut cfg = PipelineConfig::new(ManifestId([1; 32]));
     cfg.audit_rate = audit;
     cfg.prefill_chunk = 2;
-    (Pipeline::new(Arc::new(FakeHead), net, stats.clone(), cfg), stats)
+    (
+        Pipeline::new(Arc::new(FakeHead), net, stats.clone(), cfg),
+        stats,
+    )
 }
 
 fn params(n: u32) -> GenerateParams {
@@ -241,7 +262,11 @@ async fn failover_with_replan() {
     let (p, stats) = pipeline(net, 0.0);
     // Make the split route preferred initially.
     let recs = p.net.find_records(ManifestId([1; 32])).await;
-    let whole = recs.iter().find(|r| r.record.layers.len() == 8).unwrap().peer_id;
+    let whole = recs
+        .iter()
+        .find(|r| r.record.layers.len() == 8)
+        .unwrap()
+        .peer_id;
     for _ in 0..5 {
         stats.success(&whole, 5000.0);
     }
@@ -256,7 +281,10 @@ async fn no_route_is_an_error() {
     let (net, _) = FakeNet::new(&[(0, 4, Behave::Honest)]);
     let (p, _) = pipeline(net, 0.0);
     let (tx, _rx) = mpsc::channel(4);
-    assert!(matches!(p.generate(vec![1], &params(2), tx).await, Err(PipelineError::NoRoute(_))));
+    assert!(matches!(
+        p.generate(vec![1], &params(2), tx).await,
+        Err(PipelineError::NoRoute(_))
+    ));
     let (tx, _rx) = mpsc::channel(4);
     assert!(matches!(
         p.generate(vec![1; 300], &params(2), tx).await,
@@ -266,7 +294,11 @@ async fn no_route_is_an_error() {
 
 #[tokio::test]
 async fn audit_catches_cheater() {
-    let (net, ids) = FakeNet::new(&[(0, 8, Behave::Cheat), (0, 8, Behave::Honest), (0, 8, Behave::Honest)]);
+    let (net, ids) = FakeNet::new(&[
+        (0, 8, Behave::Cheat),
+        (0, 8, Behave::Honest),
+        (0, 8, Behave::Honest),
+    ]);
     let (p, stats) = pipeline(net, 1.0);
     // Give the honest peers some history so they win the trust comparison.
     for id in &ids[1..] {

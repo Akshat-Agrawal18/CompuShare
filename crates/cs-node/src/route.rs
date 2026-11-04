@@ -87,7 +87,12 @@ struct Partial {
 }
 
 /// The cheapest chain, or `None` if no chain covers every layer.
-pub fn plan(records: &[RecordInfo], req: &RouteRequest<'_>, stats: &LocalStats, cfg: &RouteConfig) -> Option<Vec<RecordInfo>> {
+pub fn plan(
+    records: &[RecordInfo],
+    req: &RouteRequest<'_>,
+    stats: &LocalStats,
+    cfg: &RouteConfig,
+) -> Option<Vec<RecordInfo>> {
     let n = req.n_layer as usize;
     if n == 0 {
         return None;
@@ -114,10 +119,10 @@ pub fn plan(records: &[RecordInfo], req: &RouteRequest<'_>, stats: &LocalStats, 
                     continue;
                 }
                 let mut cost = p.cost + c;
-                if let Some(pre) = &r.ip_prefix {
-                    if p.prefixes.contains(pre) {
-                        cost += cfg.same_prefix_penalty_ms;
-                    }
+                if let Some(pre) = &r.ip_prefix
+                    && p.prefixes.contains(pre)
+                {
+                    cost += cfg.same_prefix_penalty_ms;
                 }
                 if p.peers.contains(&r.peer_id) {
                     // Same peer twice: allowed (it may run two engines) but
@@ -154,7 +159,11 @@ pub fn replacement(
 ) -> Option<RecordInfo> {
     records
         .iter()
-        .filter(|r| r.record.layers == hop.record.layers && r.peer_id != hop.peer_id && usable(r, req, stats))
+        .filter(|r| {
+            r.record.layers == hop.record.layers
+                && r.peer_id != hop.peer_id
+                && usable(r, req, stats)
+        })
         .min_by(|a, b| hop_cost(a, stats, cfg).total_cmp(&hop_cost(b, stats, cfg)))
         .cloned()
 }
@@ -196,7 +205,9 @@ mod tests {
     }
 
     fn ranges(v: &[RecordInfo]) -> Vec<(u32, u32)> {
-        v.iter().map(|r| (r.record.layers.start(), r.record.layers.end())).collect()
+        v.iter()
+            .map(|r| (r.record.layers.start(), r.record.layers.end()))
+            .collect()
     }
 
     #[test]
@@ -204,7 +215,10 @@ mod tests {
         let ex = HashSet::new();
         let s = LocalStats::in_memory();
         let recs = vec![info(0, 4, "a"), info(4, 8, "b"), info(0, 8, "c")];
-        assert_eq!(ranges(&plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap()), vec![(0, 8)]);
+        assert_eq!(
+            ranges(&plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap()),
+            vec![(0, 8)]
+        );
         // The whole-model provider turns out slow.
         for _ in 0..5 {
             s.success(&recs[2].peer_id, 2000.0);

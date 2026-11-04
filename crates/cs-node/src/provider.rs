@@ -26,7 +26,9 @@ use cs_proto::chunk::{ChunkRequest, ChunkResponse};
 use cs_proto::ed25519_dalek::SigningKey;
 use cs_proto::forward::{ForwardRequest, ForwardResponse};
 use cs_proto::session::{MAX_SESSION_CTX, SessionRequest, SessionResponse};
-use cs_proto::{Backend, DType, ErrorCode, ErrorMsg, LayerRange, ManifestId, PeerKey, SessionId, SwarmId};
+use cs_proto::{
+    Backend, DType, ErrorCode, ErrorMsg, LayerRange, ManifestId, PeerKey, SessionId, SwarmId,
+};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -204,7 +206,11 @@ fn err(code: ErrorCode, m: impl Into<String>) -> ErrorMsg {
 
 impl ProviderService {
     /// A service over a loaded engine. `chunks` serves model data to peers.
-    pub fn new(cfg: ProviderConfig, engine: Arc<dyn BlockEngine>, chunks: Option<ChunkServer>) -> Result<Self, String> {
+    pub fn new(
+        cfg: ProviderConfig,
+        engine: Arc<dyn BlockEngine>,
+        chunks: Option<ChunkServer>,
+    ) -> Result<Self, String> {
         let shape = engine.shape();
         if cfg.layers.end() > shape.n_layer {
             return Err(format!(
@@ -252,13 +258,24 @@ impl ProviderService {
         }
         let tps = 1.0 / took.as_secs_f64();
         let old = f64::from_bits(self.throughput_bits.load(Ordering::Relaxed));
-        let new = if old == 0.0 { tps } else { old * 0.9 + tps * 0.1 };
-        self.throughput_bits
-            .store(new.min(f64::from(cs_proto::announce::MAX_THROUGHPUT)).to_bits(), Ordering::Relaxed);
+        let new = if old == 0.0 {
+            tps
+        } else {
+            old * 0.9 + tps * 0.1
+        };
+        self.throughput_bits.store(
+            new.min(f64::from(cs_proto::announce::MAX_THROUGHPUT))
+                .to_bits(),
+            Ordering::Relaxed,
+        );
     }
 
     /// Build and sign this provider's current record.
-    pub async fn signed_record(&self, swarm_id: SwarmId, key: &SigningKey) -> Result<SignedProviderRecord, String> {
+    pub async fn signed_record(
+        &self,
+        swarm_id: SwarmId,
+        key: &SigningKey,
+    ) -> Result<SignedProviderRecord, String> {
         let open = self.sessions.lock().await.map.len() as u32;
         let free = if self.draining.load(Ordering::Relaxed) {
             0
@@ -284,7 +301,14 @@ impl ProviderService {
         SignedProviderRecord::sign(rec, key).map_err(|e| e.to_string())
     }
 
-    async fn open(&self, peer: &PeerInfo, manifest_id: ManifestId, layers: LayerRange, n_ctx: u32, dtype: DType) -> SessionResponse {
+    async fn open(
+        &self,
+        peer: &PeerInfo,
+        manifest_id: ManifestId,
+        layers: LayerRange,
+        n_ctx: u32,
+        dtype: DType,
+    ) -> SessionResponse {
         let refuse = |e: ErrorMsg| {
             inc(&self.metrics.sessions_refused);
             SessionResponse::Error(e)
@@ -296,10 +320,16 @@ impl ProviderService {
             return refuse(err(ErrorCode::NotFound, "model not served here"));
         }
         if layers != self.cfg.layers {
-            return refuse(err(ErrorCode::NotFound, "exactly the served layer range must be requested"));
+            return refuse(err(
+                ErrorCode::NotFound,
+                "exactly the served layer range must be requested",
+            ));
         }
         if n_ctx == 0 || n_ctx > self.cfg.n_ctx_max {
-            return refuse(err(ErrorCode::Budget, format!("n_ctx must be in 1..={}", self.cfg.n_ctx_max)));
+            return refuse(err(
+                ErrorCode::Budget,
+                format!("n_ctx must be in 1..={}", self.cfg.n_ctx_max),
+            ));
         }
         let (net_id, engine_id) = match (random_bytes::<16>(), random_bytes::<16>()) {
             (Ok(a), Ok(b)) => (SessionId(a), b),
@@ -340,12 +370,15 @@ impl ProviderService {
                     x.generation = self.engine.generation();
                 }
                 inc(&self.metrics.sessions_opened);
-                self.metrics.sessions_open.store(s.map.len() as u64, Ordering::Relaxed);
+                self.metrics
+                    .sessions_open
+                    .store(s.map.len() as u64, Ordering::Relaxed);
                 tracing::debug!(peer = %peer.peer_id, session = %net_id, n_ctx, "session opened");
                 SessionResponse::Opened {
                     session_id: net_id,
                     n_ctx,
-                    idle_timeout_ms: u32::try_from(self.cfg.idle_timeout.as_millis()).unwrap_or(u32::MAX),
+                    idle_timeout_ms: u32::try_from(self.cfg.idle_timeout.as_millis())
+                        .unwrap_or(u32::MAX),
                 }
             }
             Err(e) => {
@@ -367,15 +400,16 @@ impl ProviderService {
                 _ => return SessionResponse::Error(err(ErrorCode::NotFound, "no such session")),
             }
             let x = s.map.remove(&id);
-            self.metrics.sessions_open.store(s.map.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .sessions_open
+                .store(s.map.len() as u64, Ordering::Relaxed);
             x.map(|x| (x.engine_id, x.generation))
         };
-        if let Some((eid, generation)) = engine_id {
-            if generation == self.engine.generation() {
-                if let Err(e) = self.engine.close_session(eid).await {
-                    tracing::debug!(error = %e, "engine close_session failed");
-                }
-            }
+        if let Some((eid, generation)) = engine_id
+            && generation == self.engine.generation()
+            && let Err(e) = self.engine.close_session(eid).await
+        {
+            tracing::debug!(error = %e, "engine close_session failed");
         }
         SessionResponse::Closed { session_id: id }
     }
@@ -388,7 +422,10 @@ impl ProviderService {
         let shape = self.engine.shape();
         let t = &req.tensor;
         if t.n_embd() != shape.n_embd {
-            return reject(err(ErrorCode::BadRequest, format!("n_embd must be {}", shape.n_embd)));
+            return reject(err(
+                ErrorCode::BadRequest,
+                format!("n_embd must be {}", shape.n_embd),
+            ));
         }
         let rows = t.n_tokens();
         let engine_id = {
@@ -406,16 +443,28 @@ impl ProviderService {
                 return reject(err(ErrorCode::Expired, "session lost in an engine restart"));
             }
             if x.in_flight {
-                return reject(err(ErrorCode::BadState, "a step is already in flight for this session"));
+                return reject(err(
+                    ErrorCode::BadState,
+                    "a step is already in flight for this session",
+                ));
             }
             if req.step != x.next_step {
-                return reject(err(ErrorCode::BadState, format!("expected step {}", x.next_step)));
+                return reject(err(
+                    ErrorCode::BadState,
+                    format!("expected step {}", x.next_step),
+                ));
             }
             if t.dtype() != x.dtype {
-                return reject(err(ErrorCode::BadRequest, "dtype differs from the session's"));
+                return reject(err(
+                    ErrorCode::BadRequest,
+                    "dtype differs from the session's",
+                ));
             }
             if req.pos > x.len {
-                return reject(err(ErrorCode::BadRequest, "pos is beyond the session length"));
+                return reject(err(
+                    ErrorCode::BadRequest,
+                    "pos is beyond the session length",
+                ));
             }
             match req.pos.checked_add(rows) {
                 Some(end) if end <= x.n_ctx => {}
@@ -431,7 +480,11 @@ impl ProviderService {
         let took = started.elapsed();
         let mut s = self.sessions.lock().await;
         match res {
-            Ok(out) if out.n_tokens() == rows && out.n_embd() == shape.n_embd && out.dtype() == t.dtype() => {
+            Ok(out)
+                if out.n_tokens() == rows
+                    && out.n_embd() == shape.n_embd
+                    && out.dtype() == t.dtype() =>
+            {
                 if let Some(x) = s.map.get_mut(&req.session_id) {
                     x.in_flight = false;
                     x.len = req.pos + rows;
@@ -439,7 +492,9 @@ impl ProviderService {
                 }
                 drop(s);
                 inc(&self.metrics.forwards_ok);
-                self.metrics.tokens_processed.fetch_add(u64::from(rows), Ordering::Relaxed);
+                self.metrics
+                    .tokens_processed
+                    .fetch_add(u64::from(rows), Ordering::Relaxed);
                 self.observe_throughput(rows, took);
                 ForwardResponse::Ok {
                     step: req.step,
@@ -471,7 +526,9 @@ impl ProviderService {
                         err(ErrorCode::BadState, m.clone())
                     }
                 };
-                self.metrics.sessions_open.store(s.map.len() as u64, Ordering::Relaxed);
+                self.metrics
+                    .sessions_open
+                    .store(s.map.len() as u64, Ordering::Relaxed);
                 ForwardResponse::Error(msg)
             }
         }
@@ -486,7 +543,9 @@ impl ProviderService {
             let ids: Vec<SessionId> = s
                 .map
                 .iter()
-                .filter(|(_, x)| !x.in_flight && (x.last_used.elapsed() >= cutoff || x.generation != gen_now))
+                .filter(|(_, x)| {
+                    !x.in_flight && (x.last_used.elapsed() >= cutoff || x.generation != gen_now)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             let v = ids
@@ -494,15 +553,17 @@ impl ProviderService {
                 .filter_map(|id| s.map.remove(id))
                 .map(|x| (x.engine_id, x.generation))
                 .collect();
-            self.metrics.sessions_open.store(s.map.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .sessions_open
+                .store(s.map.len() as u64, Ordering::Relaxed);
             v
         };
         for (eid, generation) in &victims {
             inc(&self.metrics.sessions_evicted);
-            if *generation == gen_now {
-                if let Err(e) = self.engine.close_session(*eid).await {
-                    tracing::debug!(error = %e, "closing idle session failed");
-                }
+            if *generation == gen_now
+                && let Err(e) = self.engine.close_session(*eid).await
+            {
+                tracing::debug!(error = %e, "closing idle session failed");
             }
         }
         victims.len()
@@ -518,8 +579,14 @@ impl ProviderService {
                 .filter(|(_, x)| x.owner == *peer && !x.in_flight)
                 .map(|(id, _)| *id)
                 .collect();
-            let v = ids.iter().filter_map(|id| s.map.remove(id)).map(|x| x.engine_id).collect();
-            self.metrics.sessions_open.store(s.map.len() as u64, Ordering::Relaxed);
+            let v = ids
+                .iter()
+                .filter_map(|id| s.map.remove(id))
+                .map(|x| x.engine_id)
+                .collect();
+            self.metrics
+                .sessions_open
+                .store(s.map.len() as u64, Ordering::Relaxed);
             v
         };
         for eid in victims {
@@ -649,10 +716,10 @@ impl InboundHandler for HandlerSlot {
     }
 
     async fn chunk(&self, peer: PeerInfo, req: ChunkRequest) -> ChunkResponse {
-        if let Some(p) = self.get() {
-            if p.chunks.is_some() {
-                return InboundHandler::chunk(&*p, peer, req).await;
-            }
+        if let Some(p) = self.get()
+            && p.chunks.is_some()
+        {
+            return InboundHandler::chunk(&*p, peer, req).await;
         }
         match self.chunk_server() {
             Some(c) => c.serve(&req).await,
@@ -675,7 +742,12 @@ pub async fn run_evictor(p: Arc<ProviderService>) {
 
 /// Re-sign and publish the provider's record every `every` until the
 /// service drains.
-pub async fn run_announcer(p: Arc<ProviderService>, net: cs_net::NetHandle, key: SigningKey, every: Duration) {
+pub async fn run_announcer(
+    p: Arc<ProviderService>,
+    net: cs_net::NetHandle,
+    key: SigningKey,
+    every: Duration,
+) {
     while !p.is_draining() {
         match p.signed_record(net.swarm_id(), &key).await {
             Ok(r) => {
@@ -707,7 +779,10 @@ mod tests {
     #[async_trait]
     impl BlockEngine for FakeBlocks {
         fn shape(&self) -> BlockShape {
-            BlockShape { n_layer: 8, n_embd: 4 }
+            BlockShape {
+                n_layer: 8,
+                n_embd: 4,
+            }
         }
         fn generation(&self) -> u64 {
             self.generation.load(Ordering::SeqCst)
@@ -716,7 +791,12 @@ mod tests {
             self.sessions.lock().unwrap().insert(id, n_ctx);
             Ok(())
         }
-        async fn forward(&self, id: [u8; 16], _pos: u32, input: &Tensor) -> Result<Tensor, EngineFailure> {
+        async fn forward(
+            &self,
+            id: [u8; 16],
+            _pos: u32,
+            input: &Tensor,
+        ) -> Result<Tensor, EngineFailure> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 self.generation.fetch_add(1, Ordering::SeqCst);
                 self.sessions.lock().unwrap().clear();
@@ -796,15 +876,33 @@ mod tests {
         let out = run(&s, &a, fwd(id, 0, 0, 3, 4)).await.unwrap();
         assert_eq!(out.to_f32(), vec![5.0; 12]);
         // Wrong step.
-        assert_eq!(run(&s, &a, fwd(id, 5, 3, 1, 4)).await.unwrap_err().code, ErrorCode::BadState);
+        assert_eq!(
+            run(&s, &a, fwd(id, 5, 3, 1, 4)).await.unwrap_err().code,
+            ErrorCode::BadState
+        );
         // Wrong n_embd.
-        assert_eq!(run(&s, &a, fwd(id, 1, 3, 1, 5)).await.unwrap_err().code, ErrorCode::BadRequest);
+        assert_eq!(
+            run(&s, &a, fwd(id, 1, 3, 1, 5)).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
         // pos beyond length.
-        assert_eq!(run(&s, &a, fwd(id, 1, 4, 1, 4)).await.unwrap_err().code, ErrorCode::BadRequest);
+        assert_eq!(
+            run(&s, &a, fwd(id, 1, 4, 1, 4)).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
         // Context overflow.
-        assert_eq!(run(&s, &a, fwd(id, 1, 3, 6, 4)).await.unwrap_err().code, ErrorCode::Budget);
+        assert_eq!(
+            run(&s, &a, fwd(id, 1, 3, 6, 4)).await.unwrap_err().code,
+            ErrorCode::Budget
+        );
         // Another peer cannot use the session.
-        assert_eq!(run(&s, &peer(2), fwd(id, 1, 3, 1, 4)).await.unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(
+            run(&s, &peer(2), fwd(id, 1, 3, 1, 4))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
         // Rewind (failover replay / regeneration) is allowed.
         run(&s, &a, fwd(id, 1, 0, 2, 4)).await.unwrap();
         run(&s, &a, fwd(id, 2, 2, 1, 4)).await.unwrap();
@@ -825,14 +923,28 @@ mod tests {
             n_ctx: 8,
             dtype: DType::F32,
         };
-        assert!(matches!(InboundHandler::session(&s, a.clone(), bad).await, SessionResponse::Error(e) if e.code == ErrorCode::NotFound));
+        assert!(
+            matches!(InboundHandler::session(&s, a.clone(), bad).await, SessionResponse::Error(e) if e.code == ErrorCode::NotFound)
+        );
         assert_eq!(open(&s, &a, 65).await.unwrap_err().code, ErrorCode::Budget);
         open(&s, &a, 50).await.unwrap();
         open(&s, &a, 50).await.unwrap();
-        assert_eq!(open(&s, &a, 10).await.unwrap_err().code, ErrorCode::Busy, "per-peer limit");
-        assert_eq!(open(&s, &b, 60).await.unwrap_err().code, ErrorCode::Busy, "ctx budget");
+        assert_eq!(
+            open(&s, &a, 10).await.unwrap_err().code,
+            ErrorCode::Busy,
+            "per-peer limit"
+        );
+        assert_eq!(
+            open(&s, &b, 60).await.unwrap_err().code,
+            ErrorCode::Busy,
+            "ctx budget"
+        );
         open(&s, &b, 50).await.unwrap();
-        assert_eq!(open(&s, &peer(3), 1).await.unwrap_err().code, ErrorCode::Busy, "global limit");
+        assert_eq!(
+            open(&s, &peer(3), 1).await.unwrap_err().code,
+            ErrorCode::Busy,
+            "global limit"
+        );
         let rec = s
             .signed_record(SwarmId([0; 32]), &SigningKey::from_bytes(&[5; 32]))
             .await
@@ -853,7 +965,10 @@ mod tests {
         ));
         assert_eq!(s.evict_idle().await, 1);
         assert!(e.sessions.lock().unwrap().is_empty());
-        assert_eq!(run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(
+            run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
     }
 
     #[tokio::test]
@@ -863,8 +978,14 @@ mod tests {
         let id = open(&s, &a, 8).await.unwrap();
         let id2 = open(&s, &a, 8).await.unwrap();
         e.fail_next.store(true, Ordering::SeqCst);
-        assert_eq!(run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code, ErrorCode::Internal);
-        assert_eq!(run(&s, &a, fwd(id2, 0, 0, 1, 4)).await.unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(
+            run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code,
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            run(&s, &a, fwd(id2, 0, 0, 1, 4)).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
         assert_eq!(s.metrics().snapshot().engine_restarts, 1);
         // New sessions work again.
         let id3 = open(&s, &a, 8).await.unwrap();

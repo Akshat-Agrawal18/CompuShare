@@ -476,10 +476,10 @@ pub fn parse(bytes: &[u8], file_len: Option<u64>) -> Result<Gguf, GgufError> {
             .and_then(|e| e.checked_add(data_offset))
             .ok_or_else(|| GgufError::Invalid(format!("tensor {}: offset overflow", t.name)))?;
         spans.push((t.offset, end - data_offset));
-        if let Some(fl) = file_len {
-            if end > fl {
-                return invalid(format!("tensor {} extends past end of file", t.name));
-            }
+        if let Some(fl) = file_len
+            && end > fl
+        {
+            return invalid(format!("tensor {} extends past end of file", t.name));
         }
     }
     spans.sort_unstable();

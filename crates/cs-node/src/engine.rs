@@ -36,7 +36,9 @@ impl From<EngineError> for EngineFailure {
         match &e {
             EngineError::Engine { code, message } => match code {
                 EngineErrorCode::Budget => EngineFailure::Budget(message.clone()),
-                EngineErrorCode::BadArg | EngineErrorCode::NotSupported => EngineFailure::BadRequest(message.clone()),
+                EngineErrorCode::BadArg | EngineErrorCode::NotSupported => {
+                    EngineFailure::BadRequest(message.clone())
+                }
                 EngineErrorCode::BadState => EngineFailure::BadState(message.clone()),
                 _ => EngineFailure::Crashed(e.to_string()),
             },
@@ -66,7 +68,12 @@ pub trait BlockEngine: Send + Sync + 'static {
     /// Open a KV session.
     async fn open_session(&self, id: [u8; 16], n_ctx: u32) -> Result<(), EngineFailure>;
     /// Run the blocks.
-    async fn forward(&self, id: [u8; 16], pos: u32, input: &Tensor) -> Result<Tensor, EngineFailure>;
+    async fn forward(
+        &self,
+        id: [u8; 16],
+        pos: u32,
+        input: &Tensor,
+    ) -> Result<Tensor, EngineFailure>;
     /// Close a KV session.
     async fn close_session(&self, id: [u8; 16]) -> Result<(), EngineFailure>;
     /// Stop the engine.
@@ -109,7 +116,12 @@ pub trait HeadEngine: Send + Sync + 'static {
     /// Model facts.
     fn info(&self) -> HeadInfo;
     /// Text to token ids.
-    async fn tokenize(&self, text: &str, add_bos: bool, parse_special: bool) -> Result<Vec<i32>, EngineFailure>;
+    async fn tokenize(
+        &self,
+        text: &str,
+        add_bos: bool,
+        parse_special: bool,
+    ) -> Result<Vec<i32>, EngineFailure>;
     /// Token ids to raw bytes (may end mid UTF-8 sequence).
     async fn detokenize(&self, ids: &[i32]) -> Result<Vec<u8>, EngineFailure>;
     /// Token embeddings, f32 `[ids.len(), n_embd]`.
@@ -160,14 +172,18 @@ pub struct ProcessBlocks {
 
 impl std::fmt::Debug for ProcessBlocks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProcessBlocks").field("info", &self.p.info).finish()
+        f.debug_struct("ProcessBlocks")
+            .field("info", &self.p.info)
+            .finish()
     }
 }
 
 impl ProcessBlocks {
     /// Wrap an engine that has completed a blocks-mode LOAD.
     pub fn new(engine: Engine) -> Result<Self, EngineFailure> {
-        Ok(Self { p: Proc::new(engine)? })
+        Ok(Self {
+            p: Proc::new(engine)?,
+        })
     }
 
     /// Model information from LOAD_OK.
@@ -197,7 +213,12 @@ impl BlockEngine for ProcessBlocks {
         }
     }
 
-    async fn forward(&self, id: [u8; 16], pos: u32, input: &Tensor) -> Result<Tensor, EngineFailure> {
+    async fn forward(
+        &self,
+        id: [u8; 16],
+        pos: u32,
+        input: &Tensor,
+    ) -> Result<Tensor, EngineFailure> {
         let mut e = self.p.engine.lock().await;
         match e.forward(id, pos, input).await {
             Ok(t) => Ok(t),
@@ -226,14 +247,18 @@ pub struct ProcessHead {
 
 impl std::fmt::Debug for ProcessHead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProcessHead").field("info", &self.p.info).finish()
+        f.debug_struct("ProcessHead")
+            .field("info", &self.p.info)
+            .finish()
     }
 }
 
 impl ProcessHead {
     /// Wrap an engine that has completed a head-mode LOAD.
     pub fn new(engine: Engine) -> Result<Self, EngineFailure> {
-        Ok(Self { p: Proc::new(engine)? })
+        Ok(Self {
+            p: Proc::new(engine)?,
+        })
     }
 }
 
@@ -243,7 +268,12 @@ impl HeadEngine for ProcessHead {
         HeadInfo::from(&self.p.info)
     }
 
-    async fn tokenize(&self, text: &str, add_bos: bool, parse_special: bool) -> Result<Vec<i32>, EngineFailure> {
+    async fn tokenize(
+        &self,
+        text: &str,
+        add_bos: bool,
+        parse_special: bool,
+    ) -> Result<Vec<i32>, EngineFailure> {
         let mut e = self.p.engine.lock().await;
         match e.tokenize(text, add_bos, parse_special).await {
             Ok(t) => Ok(t),
