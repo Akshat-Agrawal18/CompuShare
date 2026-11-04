@@ -138,7 +138,7 @@ uint32_t BlocksModel::session_length(const proto::SessionId& id) const {
 }
 
 void BlocksModel::forward(const proto::SessionId& id, uint32_t pos, const float* in,
-                          uint32_t n_tokens, float* out) {
+                          uint32_t n_tokens, float* out, const std::function<void()>& validate) {
     Session& s = get(id);
     if (pos > s.len) {
         fail(ErrorCode::BadArg, "pos " + std::to_string(pos) + " > session length " +
@@ -148,12 +148,79 @@ void BlocksModel::forward(const proto::SessionId& id, uint32_t pos, const float*
         fail(ErrorCode::Budget, "pos + n_tokens = " + std::to_string(uint64_t(pos) + n_tokens) +
                                     " exceeds session n_ctx " + std::to_string(s.n_ctx));
     }
-    s.len = pos;  // truncate (no-op when pos == len)
-    const size_t E = hp_.n_embd;
-    for (uint32_t off = 0; off < n_tokens; off += kUbatch) {
-        const uint32_t n = std::min(kUbatch, n_tokens - off);
-        run_ubatch(s, pos + off, in + size_t(off) * E, n, out + size_t(off) * E);
-        s.len = pos + off + n;
+    const uint32_t old_len = s.len;
+    const uint32_t end = pos + n_tokens;
+    // Cells this step overwrites that hold accepted data (pos < len means
+    // the caller is regenerating from pos).
+    const uint32_t keep_hi = std::min(old_len, end);
+    std::vector<uint8_t> saved;
+    if (pos < keep_hi) saved = save_cells(s, pos, keep_hi);
+    try {
+        s.len = pos;  // truncate (no-op when pos == len)
+        const size_t E = hp_.n_embd;
+        for (uint32_t off = 0; off < n_tokens; off += kUbatch) {
+            const uint32_t n = std::min(kUbatch, n_tokens - off);
+            run_ubatch(s, pos + off, in + size_t(off) * E, n, out + size_t(off) * E);
+            s.len = pos + off + n;
+        }
+        if (validate) validate();
+    } catch (...) {
+        // Roll back. Cells past the old length are zeroed rather than left
+        // with this step's values: attention reads padded KV views (kKvPad)
+        // with those cells masked, and a rejected step may have left
+        // non-finite values there, which would turn 0 * inf into NaN.
+        if (pos < keep_hi) load_cells(s, pos, keep_hi, saved);
+        if (std::max(pos, old_len) < end) zero_cells(s, std::max(pos, old_len), end);
+        s.len = old_len;
+        throw;
+    }
+}
+
+std::vector<uint8_t> BlocksModel::save_cells(const Session& s, uint32_t lo, uint32_t hi) const {
+    const size_t k_row = ggml_row_size(GGML_TYPE_F16, hp_.n_embd_kv());
+    const size_t f16 = ggml_type_size(GGML_TYPE_F16);
+    const size_t n = hi - lo;
+    const size_t channels = hp_.n_embd_kv();
+    std::vector<uint8_t> b(s.k.size() * (k_row * n + channels * f16 * n));
+    size_t at = 0;
+    for (size_t li = 0; li < s.k.size(); ++li) {
+        ggml_backend_tensor_get(s.k[li], b.data() + at, k_row * lo, k_row * n);
+        at += k_row * n;
+        for (size_t c = 0; c < channels; ++c) {
+            ggml_backend_tensor_get(s.v[li], b.data() + at, s.v[li]->nb[1] * c + f16 * lo, f16 * n);
+            at += f16 * n;
+        }
+    }
+    return b;
+}
+
+void BlocksModel::load_cells(Session& s, uint32_t lo, uint32_t hi,
+                             const std::vector<uint8_t>& b) const {
+    const size_t k_row = ggml_row_size(GGML_TYPE_F16, hp_.n_embd_kv());
+    const size_t f16 = ggml_type_size(GGML_TYPE_F16);
+    const size_t n = hi - lo;
+    const size_t channels = hp_.n_embd_kv();
+    size_t at = 0;
+    for (size_t li = 0; li < s.k.size(); ++li) {
+        ggml_backend_tensor_set(s.k[li], b.data() + at, k_row * lo, k_row * n);
+        at += k_row * n;
+        for (size_t c = 0; c < channels; ++c) {
+            ggml_backend_tensor_set(s.v[li], b.data() + at, s.v[li]->nb[1] * c + f16 * lo, f16 * n);
+            at += f16 * n;
+        }
+    }
+}
+
+void BlocksModel::zero_cells(Session& s, uint32_t lo, uint32_t hi) const {
+    const size_t k_row = ggml_row_size(GGML_TYPE_F16, hp_.n_embd_kv());
+    const size_t f16 = ggml_type_size(GGML_TYPE_F16);
+    const size_t n = hi - lo;
+    const size_t channels = hp_.n_embd_kv();
+    for (size_t li = 0; li < s.k.size(); ++li) {
+        ggml_backend_tensor_memset(s.k[li], 0, k_row * lo, k_row * n);
+        for (size_t c = 0; c < channels; ++c) {
+            ggml_backend_tensor_memset(s.v[li], 0, s.v[li]->nb[1] * c + f16 * lo, f16 * n);
+        }
     }
 }
 
@@ -164,7 +231,9 @@ void BlocksModel::run_ubatch(Session& s, uint32_t pos, const float* in, uint32_t
     const int64_t HKV = hp_.n_head_kv;
     const int64_t Q = hp_.n_embd_q();
     const int64_t KV = hp_.n_embd_kv();
-    const int64_t n_kv = int64_t(pos) + n;
+    const uint32_t used = pos + n;
+    const int64_t n_kv =
+        std::min<int64_t>(s.n_ctx, std::max<uint32_t>(kKvPad, (used + kKvPad - 1) / kKvPad * kKvPad));
     const size_t f16 = ggml_type_size(GGML_TYPE_F16);
 
     Compute::Graph g = compute_.begin_graph();

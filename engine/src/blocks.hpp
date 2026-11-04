@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -23,6 +24,16 @@ class BlocksModel {
 public:
     // Max tokens per internal graph evaluation; longer FORWARDs are split.
     static constexpr uint32_t kUbatch = 512;
+    // Attention runs over the first max(kKvPad, pos + n rounded up to
+    // kKvPad) cache cells (at most n_ctx), with the unused ones masked,
+    // exactly as llama.cpp pads its KV view. The length matters for results:
+    // ggml's F16 kernels on ARM accumulate in F16 in 32-wide steps and
+    // finish the remainder in F32, so the same attention computed over a
+    // different view length rounds differently (~1e-3 relative). Matching
+    // llama.cpp keeps engine output identical to llama.cpp's on every CPU.
+    // The cells beyond the session length are zeroed or stale but finite,
+    // and get exactly zero weight after the softmax.
+    static constexpr uint32_t kKvPad = 256;
 
     BlocksModel(const GgufFile& f, const HParams& hp, uint32_t layer_start, uint32_t layer_end,
                 const BlocksLimits& limits, Compute& compute);
@@ -42,8 +53,12 @@ public:
 
     // Runs the loaded layers on n_tokens rows starting at position pos.
     // `in` and `out` hold n_tokens * n_embd floats (may not alias).
+    // `validate` (if set) checks `out` after the compute and throws to reject
+    // it. The step is all-or-nothing: if anything throws, the session's
+    // length and every KV cell the step wrote are restored, so the session
+    // is exactly as before the call.
     void forward(const proto::SessionId& id, uint32_t pos, const float* in, uint32_t n_tokens,
-                 float* out);
+                 float* out, const std::function<void()>& validate = {});
 
     static size_t graph_nodes_for(uint32_t n_layers) { return 64u * n_layers + 256u; }
     static size_t tensors_for(uint32_t n_layers) { return 24u * n_layers + 4u; }
@@ -67,6 +82,11 @@ private:
     };
 
     Session& get(const proto::SessionId& id);
+    // KV cells [lo, hi) of every local layer, as raw bytes (K rows, then the
+    // matching slice of each transposed V row).
+    std::vector<uint8_t> save_cells(const Session& s, uint32_t lo, uint32_t hi) const;
+    void load_cells(Session& s, uint32_t lo, uint32_t hi, const std::vector<uint8_t>& b) const;
+    void zero_cells(Session& s, uint32_t lo, uint32_t hi) const;
     void run_ubatch(Session& s, uint32_t pos, const float* in, uint32_t n, float* out);
 
     HParams hp_;

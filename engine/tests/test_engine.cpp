@@ -320,6 +320,41 @@ TEST(f16_tensors) {
     CHECK(max_abs_diff(y16, y32) <= 2e-3f * max_abs(y32));
 }
 
+// A FORWARD whose result is out of range is rejected with BAD_ARG and must
+// leave the session exactly as it was (docs/engine-ipc.md): same length, and
+// the KV cells it wrote restored, both when appending and when regenerating
+// over accepted cells. The error is per request: the engine keeps working.
+TEST(rejected_forward_leaves_session_unchanged) {
+    const std::string f = model("tiny-f32.gguf");
+    const uint32_t E = 64;
+    const auto a = random_hidden(4, E, 31);
+    const auto b = random_hidden(3, E, 32);
+    std::vector<float> ab = a;
+    ab.insert(ab.end(), b.begin(), b.end());
+    const auto ref = run_blocks(f, 0, 4, ab, 32);
+    // 65504 is the largest f16; adding the attention and FFN outputs to it
+    // in the residual stream overflows the f16 result.
+    const std::vector<float> huge(size_t(3) * E, 65504.0f);
+
+    Client c;
+    c.hello();
+    c.load(f, 1, 0, 4);
+    for (const uint32_t bad_pos : {4u, 2u}) {  // append, then regenerate over cells 2..3
+        const auto s = sid(static_cast<uint8_t>(10 + bad_pos));
+        c.open(s, 32);
+        c.forward(s, 0, a);
+        Response r = c.forward_raw(s, bad_pos, huge, true);
+        CHECK_MSG(err_of(r) == 3, r.error_message());
+        CHECK(r.error_message().find("not finite") != std::string::npos);
+        // Length is still 4: pos 5 is past the end, pos 4 appends.
+        CHECK(err_of(c.forward_raw(s, 5, rows(b, E, 0, 1))) == 3);
+        const auto y = c.forward(s, 4, b);
+        // Same cache contents as a session that never saw the bad request.
+        CHECK_MSG(max_abs_diff(y, rows(ref, E, 4, 3)) <= kTight * max_abs(ref),
+                  "bad_pos " + std::to_string(bad_pos));
+    }
+}
+
 TEST(long_prefill_is_chunked) {
     const std::string f = model("tiny-f32.gguf");
     const uint32_t E = 64, N = 1100;

@@ -245,8 +245,12 @@ std::vector<uint8_t> Engine::dispatch(uint64_t id, const P::Request& req, Outcom
         std::vector<float> in(t.n_elements());
         t.to_f32(in.data());
         std::vector<float> res(t.n_elements());
-        blocks_->forward(q->session, q->pos, in.data(), t.n_tokens, res.data());
-        check_finite(res, t.dtype == P::DType::F16);
+        // The finiteness check runs inside forward, so a rejected step leaves
+        // the session (length and KV cache) unchanged, as docs/engine-ipc.md
+        // requires. The BAD_ARG it raises is a per-request error, not fatal.
+        const bool f16 = t.dtype == P::DType::F16;
+        blocks_->forward(q->session, q->pos, in.data(), t.n_tokens, res.data(),
+                         [&] { check_finite(res, f16); });
         return P::encode_tensor(id, t.dtype, t.n_tokens, t.n_embd, res.data());
     }
     fail(ErrorCode::NotSupported, "unhandled request");
