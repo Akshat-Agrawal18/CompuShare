@@ -737,7 +737,8 @@ impl Run<'_> {
         let mut a = self.auditors[i].take()?;
         let history = self.hops[i].history.clone();
         let mut out_a = None;
-        for (p, t) in history.iter().filter(|(p, _)| *p >= a.len) {
+        let from = a.len;
+        for (p, t) in history.iter().filter(|(p, _)| *p >= from) {
             let req = ForwardRequest {
                 session_id: a.session,
                 step: a.step,

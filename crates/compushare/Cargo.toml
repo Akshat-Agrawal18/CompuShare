@@ -1,11 +1,46 @@
 [package]
 name = "compushare"
+description = "CompuShare v2 command line: node setup, private swarms, models, providing layers, chat and a local OpenAI-compatible API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# Inherits libp2p's MSRV through cs-net.
+rust-version = "1.88"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "compushare"
+path = "src/main.rs"
 
 [dependencies]
+cs-proto.workspace = true
+cs-identity.workspace = true
+cs-models.workspace = true
+cs-engine-host.workspace = true
+cs-net = { path = "../cs-net" }
+cs-node = { path = "../cs-node" }
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+axum.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "process", "io-util", "time"] }
 
 [lints]
 workspace = true
