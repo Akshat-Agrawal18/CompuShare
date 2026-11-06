@@ -21,6 +21,10 @@ pub const MIN_MAX_FRAME: u32 = 4096;
 pub const MAX_STR: usize = 1 << 20;
 /// Most backends listed in HELLO_OK.
 pub const MAX_BACKENDS: usize = 64;
+/// Most entries in one FORWARD_BATCH.
+pub const MAX_BATCH_ENTRIES: usize = 64;
+/// Longest error message the engine sends (ERROR, TENSOR_BATCH entries).
+pub const MAX_ERROR_MESSAGE: usize = 1024;
 
 /// Message types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +68,10 @@ pub enum MsgType {
     StatsOk = 20,
     /// host -> engine
     Shutdown = 21,
+    /// host -> engine
+    ForwardBatch = 23,
+    /// engine -> host
+    TensorBatch = 24,
     /// engine -> host
     Error = 255,
 }
@@ -92,6 +100,8 @@ impl MsgType {
             19 => Stats,
             20 => StatsOk,
             21 => Shutdown,
+            23 => ForwardBatch,
+            24 => TensorBatch,
             255 => Error,
             _ => return None,
         })
@@ -299,6 +309,8 @@ pub enum Request {
         /// Input hidden states.
         tensor: Tensor,
     },
+    /// FORWARD_BATCH: several sessions' steps in one request.
+    ForwardBatch(Vec<BatchEntry>),
     /// LOGITS.
     Logits {
         /// Only the last row.
@@ -312,6 +324,31 @@ pub enum Request {
     Stats,
     /// SHUTDOWN.
     Shutdown,
+}
+
+/// One FORWARD_BATCH entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchEntry {
+    /// Session.
+    pub id: [u8; 16],
+    /// Position of the first row.
+    pub pos: u32,
+    /// Input hidden states.
+    pub tensor: Tensor,
+}
+
+/// One TENSOR_BATCH entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchResult {
+    /// The entry's output.
+    Ok(Tensor),
+    /// The entry failed; its session is unchanged.
+    Err {
+        /// Code (never BAD_FRAME).
+        code: EngineErrorCode,
+        /// Message.
+        message: String,
+    },
 }
 
 /// HELLO_OK contents.
@@ -406,6 +443,8 @@ pub enum Response {
     LogitsOk(Logits),
     /// STATS_OK.
     StatsOk(Stats),
+    /// TENSOR_BATCH.
+    TensorBatch(Vec<BatchResult>),
     /// ERROR.
     Error {
         /// Code.
@@ -427,6 +466,12 @@ fn put_tensor(w: &mut Writer, t: &Tensor) {
 
 /// Read a tensor that must end exactly at the end of the payload.
 fn get_tensor(r: &mut Reader<'_>) -> Result<Tensor, WireError> {
+    get_tensor_in(r, true)
+}
+
+/// Read a tensor; with `last`, it must end exactly at the end of the
+/// payload, otherwise more data may follow (batch entries).
+fn get_tensor_in(r: &mut Reader<'_>, last: bool) -> Result<Tensor, WireError> {
     let d = r.u8()?;
     let dtype = DType::from_u8(d).ok_or(WireError::UnknownVariant {
         field: "tensor.dtype",
@@ -441,7 +486,11 @@ fn get_tensor(r: &mut Reader<'_>) -> Result<Tensor, WireError> {
         field: "tensor",
         reason: "shape out of range",
     })?;
-    if r.remaining() != len {
+    if if last {
+        r.remaining() != len
+    } else {
+        r.remaining() < len
+    } {
         return Err(WireError::Invalid {
             field: "tensor",
             reason: "data length does not match n_tokens * n_embd * element size",
@@ -485,6 +534,7 @@ impl Request {
             Request::Embed(_) => MsgType::Embed,
             Request::OpenSession { .. } => MsgType::OpenSession,
             Request::Forward { .. } => MsgType::Forward,
+            Request::ForwardBatch(_) => MsgType::ForwardBatch,
             Request::Logits { .. } => MsgType::Logits,
             Request::CloseSession(_) => MsgType::CloseSession,
             Request::Stats => MsgType::Stats,
@@ -500,6 +550,7 @@ impl Request {
             Request::Tokenize { .. } => MsgType::Tokens,
             Request::Detokenize(_) => MsgType::Text,
             Request::Embed(_) | Request::Forward { .. } => MsgType::Tensor,
+            Request::ForwardBatch(_) => MsgType::TensorBatch,
             Request::Logits { .. } => MsgType::LogitsOk,
             Request::Stats => MsgType::StatsOk,
             Request::OpenSession { .. } | Request::CloseSession(_) | Request::Shutdown => {
@@ -544,6 +595,13 @@ impl Request {
             Request::Forward { id, pos, tensor } => {
                 w.raw(id).u32(*pos);
                 put_tensor(&mut w, tensor);
+            }
+            Request::ForwardBatch(entries) => {
+                w.count(entries.len());
+                for e in entries {
+                    w.raw(&e.id).u32(e.pos);
+                    put_tensor(&mut w, &e.tensor);
+                }
             }
             Request::Logits { only_last, tensor } => {
                 w.bool(*only_last).u8(0).u8(0).u8(0);
@@ -627,6 +685,25 @@ impl Request {
                     tensor: get_tensor(&mut r)?,
                 }
             }
+            MsgType::ForwardBatch => {
+                let n = r.u32()? as usize;
+                if n == 0 || n > MAX_BATCH_ENTRIES {
+                    return Err(WireError::Invalid {
+                        field: "forward_batch.n_entries",
+                        reason: "must be in 1..=64",
+                    }
+                    .into());
+                }
+                let mut entries = Vec::with_capacity(n);
+                for i in 0..n {
+                    entries.push(BatchEntry {
+                        id: r.array()?,
+                        pos: r.u32()?,
+                        tensor: get_tensor_in(&mut r, i + 1 == n)?,
+                    });
+                }
+                Request::ForwardBatch(entries)
+            }
             MsgType::CloseSession => Request::CloseSession(r.array()?),
             other => return Err(CodecError::WrongDirection(other)),
         };
@@ -647,6 +724,7 @@ impl Response {
             Response::Ok => MsgType::Ok,
             Response::LogitsOk(_) => MsgType::LogitsOk,
             Response::StatsOk(_) => MsgType::StatsOk,
+            Response::TensorBatch(_) => MsgType::TensorBatch,
             Response::Error { .. } => MsgType::Error,
         }
     }
@@ -694,6 +772,20 @@ impl Response {
                     .u64(s.kv_bytes_used)
                     .u64(s.kv_bytes_budget)
                     .u64(s.requests_served);
+            }
+            Response::TensorBatch(results) => {
+                w.count(results.len());
+                for e in results {
+                    match e {
+                        BatchResult::Ok(t) => {
+                            w.u32(0);
+                            put_tensor(&mut w, t);
+                        }
+                        BatchResult::Err { code, message } => {
+                            w.u32(*code as u32).str(message);
+                        }
+                    }
+                }
             }
             Response::Error { code, message } => {
                 w.u32(*code as u32).str(message);
@@ -778,6 +870,35 @@ impl Response {
                 kv_bytes_budget: r.u64()?,
                 requests_served: r.u64()?,
             }),
+            MsgType::TensorBatch => {
+                let n = r.u32()? as usize;
+                if n == 0 || n > MAX_BATCH_ENTRIES {
+                    return Err(WireError::Invalid {
+                        field: "tensor_batch.n_entries",
+                        reason: "must be in 1..=64",
+                    }
+                    .into());
+                }
+                let mut results = Vec::with_capacity(n);
+                for i in 0..n {
+                    let status = r.u32()?;
+                    if status == 0 {
+                        results.push(BatchResult::Ok(get_tensor_in(&mut r, i + 1 == n)?));
+                        continue;
+                    }
+                    let code = EngineErrorCode::from_u32(status)
+                        .filter(|c| *c != EngineErrorCode::BadFrame)
+                        .ok_or(WireError::UnknownVariant {
+                            field: "tensor_batch.status",
+                            value: u64::from(status),
+                        })?;
+                    results.push(BatchResult::Err {
+                        code,
+                        message: r.str("tensor_batch.message", MAX_ERROR_MESSAGE)?.to_owned(),
+                    });
+                }
+                Response::TensorBatch(results)
+            }
             MsgType::Error => {
                 let c = r.u32()?;
                 let code = EngineErrorCode::from_u32(c).ok_or(WireError::UnknownVariant {

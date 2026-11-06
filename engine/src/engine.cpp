@@ -1,9 +1,11 @@
 #include "engine.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <set>
 
 #include "blocks.hpp"
 #include "compute.hpp"
@@ -252,6 +254,60 @@ std::vector<uint8_t> Engine::dispatch(uint64_t id, const P::Request& req, Outcom
         blocks_->forward(q->session, q->pos, in.data(), t.n_tokens, res.data(),
                          [&] { check_finite(res, f16); });
         return P::encode_tensor(id, t.dtype, t.n_tokens, t.n_embd, res.data());
+    }
+    if (const auto* q = std::get_if<P::ForwardBatchReq>(&req)) {
+        need(Mode::Blocks, "FORWARD_BATCH");
+        const size_t n = q->entries.size();
+        // Worst case: every entry succeeds, or fails with the longest message.
+        uint64_t bytes = 4;
+        for (const auto& e : q->entries) {
+            const P::TensorView& t = e.tensor;
+            bytes += 4 + std::max<uint64_t>(P::tensor_payload_size(t.dtype, t.n_tokens, t.n_embd),
+                                            4 + P::kMaxErrorMessage);
+        }
+        check_response_size(bytes, max_frame_);
+        std::vector<P::BatchResult> res(n);
+        std::vector<std::vector<float>> ins(n);
+        std::vector<BlocksModel::BatchItem> items(n);
+        std::set<P::SessionId> seen;
+        for (size_t i = 0; i < n; ++i) {
+            const P::ForwardReq& e = q->entries[i];
+            const P::TensorView& t = e.tensor;
+            P::BatchResult& r = res[i];
+            BlocksModel::BatchItem& it = items[i];
+            r.dtype = t.dtype;
+            r.n_tokens = t.n_tokens;
+            r.n_embd = t.n_embd;
+            if (t.n_embd != hp_->n_embd) {
+                it.code = static_cast<uint32_t>(ErrorCode::BadArg);
+                it.message = "tensor n_embd " + std::to_string(t.n_embd) + " != model n_embd " +
+                             std::to_string(hp_->n_embd);
+                continue;
+            }
+            if (!seen.insert(e.session).second) {
+                it.code = static_cast<uint32_t>(ErrorCode::BadArg);
+                it.message = "session appears more than once in the batch";
+                continue;
+            }
+            ins[i].resize(t.n_elements());
+            t.to_f32(ins[i].data());
+            r.data.resize(t.n_elements());
+            it.id = e.session;
+            it.pos = e.pos;
+            it.in = ins[i].data();
+            it.n_tokens = t.n_tokens;
+            it.out = r.data.data();
+            const bool f16 = t.dtype == P::DType::F16;
+            it.validate = [&r, f16] { check_finite(r.data, f16); };
+        }
+        blocks_->forward_batch(items);
+        for (size_t i = 0; i < n; ++i) {
+            if (items[i].code == 0) continue;
+            res[i].code = static_cast<ErrorCode>(items[i].code);
+            res[i].message = std::move(items[i].message);
+            res[i].data.clear();
+        }
+        return P::encode_tensor_batch(id, res);
     }
     fail(ErrorCode::NotSupported, "unhandled request");
 }

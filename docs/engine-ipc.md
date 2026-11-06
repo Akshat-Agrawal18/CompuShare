@@ -94,6 +94,8 @@ Every payload must be consumed exactly; trailing bytes are `BAD_ARG`.
 | 19 | STATS | any | empty |
 | 20 | STATS_OK | engine -> host | `u32 sessions`, `u64 kv_bytes_used`, `u64 kv_bytes_budget`, `u64 requests_served` |
 | 21 | SHUTDOWN | any | empty; engine replies `OK` and exits 0 |
+| 23 | FORWARD_BATCH | blocks | `u32 n_entries` (`1 <= n_entries <= 64`), then `n_entries x (session_id, u32 pos, tensor)` |
+| 24 | TENSOR_BATCH | engine -> host | `u32 n_entries`, then `n_entries x (u32 status, result)`: `result` is a `tensor` when `status` is 0, else `str message` and `status` is an error code |
 | 255 | ERROR | engine -> host | `u32 code`, `str message` |
 
 `FORWARD` semantics: `pos` is the position of the first row. `pos` must be
@@ -102,6 +104,33 @@ Every payload must be consumed exactly; trailing bytes are `BAD_ARG`.
 session length is `pos + n_tokens`, which must be `<= n_ctx`. The response is
 a `TENSOR` with the same `n_tokens` and dtype as the request: the hidden state
 after the last block in the loaded range.
+
+`FORWARD_BATCH` runs several sessions' `FORWARD` steps in one request; the
+engine computes their rows together (one ggml graph for up to 16 entries and
+512 rows, per-session KV views and causal masks; an entry longer than 512
+rows runs on its own, chunked like a `FORWARD`). Inside the payload each
+entry's `tensor` is followed directly by the next entry, so the tensor ends
+where its `n_tokens * n_embd` elements end; the last one must end exactly at
+the end of the payload. A malformed payload (truncated, trailing bytes, a bad
+tensor header, a non-finite value, `n_entries` out of range) is rejected
+whole with `BAD_ARG`, and wrong mode, ordering or a too large response with
+the usual frame-level `ERROR`; nothing runs then. The response size check
+assumes the worst case for every entry (its tensor, or an error message of
+1024 bytes). Otherwise the reply is a `TENSOR_BATCH` with one result per
+entry, in request order. Each entry is validated and applied exactly like a
+`FORWARD` on its own: the same error codes (`BAD_STATE` for an unknown
+session, `BAD_ARG` for `pos` beyond the session length, `n_embd` not the
+model's or a non-finite result, `BUDGET` for `pos + n_tokens > n_ctx`), the
+same truncation, and the same rollback, so a failed entry leaves its session
+unchanged while the other entries succeed. A session may appear only once
+per request; later occurrences get `BAD_ARG`. A failed graph computation
+fails (and rolls back) every entry computed in that graph with `INTERNAL`.
+Each successful tensor has the request entry's `n_tokens` and dtype and the
+values a `FORWARD` with that entry alone would return, up to float rounding
+(the engine keeps single-row entries on ggml's single-row matmul kernel so
+that on the CPU backend they match to about 1e-6 or better). Error messages
+are at most 1024 bytes. A `TENSOR_BATCH` counts as one served response in
+`requests_served`, whatever its entries' statuses.
 
 Head mode output: `EMBED` returns the token embeddings (input to layer 0)
 as an `f32` tensor.

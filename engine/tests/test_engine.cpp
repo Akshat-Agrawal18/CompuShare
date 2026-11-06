@@ -423,4 +423,163 @@ TEST(quantized_models_load) {
     }
 }
 
+// ------------------------------------------------------- FORWARD_BATCH --
+
+namespace {
+
+// Two engines with the same model: `seq` gets plain FORWARDs, `bat` the same
+// steps with the concurrent ones batched.
+struct Pair {
+    Client seq, bat;
+    uint32_t E = 0;
+    explicit Pair(const std::string& f, uint32_t n_ctx_max = 256) {
+        for (Client* c : {&seq, &bat}) {
+            c->hello();
+            E = c->load(f, 1, 0, 4, n_ctx_max, 32);
+        }
+    }
+    void open(const cs::proto::SessionId& s, uint32_t n_ctx) {
+        seq.open(s, n_ctx);
+        bat.open(s, n_ctx);
+    }
+    void both(const cs::proto::SessionId& s, uint32_t pos, const std::vector<float>& x, bool f16 = false) {
+        const auto a = seq.forward(s, pos, x, f16);
+        const auto b = bat.forward(s, pos, x, f16);
+        CHECK(max_abs_diff(a, b) == 0.0f);
+    }
+};
+
+void check_close(const std::vector<float>& want, const std::vector<float>& got, const std::string& what) {
+    const float d = max_abs_diff(want, got);
+    std::printf("    %s: max diff %g / %g\n", what.c_str(), double(d), double(max_abs(want)));
+    CHECK_MSG(d <= kTight * std::max(1.0f, max_abs(want)), what);
+}
+
+}  // namespace
+
+TEST(forward_batch_equals_sequential) {
+    for (const char* name : {"tiny-f32", "tiny-qwen2-f32", "tiny-f16", "tiny-q8_0", "tiny-llama3-f32"}) {
+        Pair p(model(std::string(name) + ".gguf"));
+        const uint32_t E = p.E;
+        // A: 5 rows then a decode row; B: 9 rows then 2 rows; C: fresh, a
+        // 3-row prefill; D: 7 rows, then regenerate from position 4 (the
+        // KV cache is truncated). E (f16): 6 rows then a decode row.
+        p.open(sid(1), 64);
+        p.open(sid(2), 64);
+        p.open(sid(3), 64);
+        p.open(sid(4), 64);
+        p.open(sid(5), 64);
+        p.both(sid(1), 0, random_hidden(5, E, 101));
+        p.both(sid(2), 0, random_hidden(9, E, 102));
+        p.both(sid(4), 0, random_hidden(7, E, 104));
+        p.both(sid(5), 0, random_hidden(6, E, 105), true);
+        std::vector<Client::BatchEntry> es = {
+            {sid(1), 5, random_hidden(1, E, 201)},
+            {sid(2), 9, random_hidden(2, E, 202)},
+            {sid(3), 0, random_hidden(3, E, 203)},
+            {sid(4), 4, random_hidden(2, E, 204)},
+            {sid(5), 6, random_hidden(1, E, 205), true},
+        };
+        const auto got = p.bat.forward_batch(es);
+        for (size_t i = 0; i < es.size(); ++i) {
+            CHECK_MSG(got[i].code == 0, got[i].message);
+            const auto want = p.seq.forward(es[i].s, es[i].pos, es[i].x, es[i].f16);
+            check_close(want, got[i].y, std::string(name) + " entry " + std::to_string(i));
+        }
+        // The caches match too: one more step on every session.
+        const uint32_t next[] = {6, 11, 3, 6, 7};
+        for (size_t i = 0; i < es.size(); ++i) {
+            const auto x = random_hidden(1, E, 300 + uint32_t(i));
+            const auto a = p.seq.forward(es[i].s, next[i], x, es[i].f16);
+            const auto b = p.bat.forward(es[i].s, next[i], x, es[i].f16);
+            check_close(a, b, std::string(name) + " after, entry " + std::to_string(i));
+        }
+    }
+}
+
+TEST(forward_batch_many_entries_and_long_rows) {
+    // 20 sessions (more than one graph holds) plus a 600-row prefill
+    // (longer than one ubatch) in one request.
+    Pair p(model("tiny-f32.gguf"), 1024);
+    const uint32_t E = p.E;
+    std::vector<Client::BatchEntry> es;
+    for (uint8_t i = 0; i < 20; ++i) {
+        p.open(sid(uint8_t(10 + i)), 64);
+        p.both(sid(uint8_t(10 + i)), 0, random_hidden(1 + i % 3, E, 400u + i));
+        es.push_back({sid(uint8_t(10 + i)), 1u + i % 3, random_hidden(1, E, 500u + i)});
+    }
+    p.open(sid(99), 1024);
+    es.insert(es.begin() + 7, Client::BatchEntry{sid(99), 0, random_hidden(600, E, 600)});
+    const auto got = p.bat.forward_batch(es);
+    for (size_t i = 0; i < es.size(); ++i) {
+        CHECK_MSG(got[i].code == 0, got[i].message);
+        const auto want = p.seq.forward(es[i].s, es[i].pos, es[i].x);
+        check_close(want, got[i].y, "entry " + std::to_string(i));
+    }
+}
+
+TEST(forward_batch_per_entry_errors) {
+    Pair p(model("tiny-f32.gguf"));
+    const uint32_t E = p.E;
+    p.open(sid(1), 32);
+    p.open(sid(2), 32);
+    p.open(sid(3), 32);
+    p.open(sid(4), 16);
+    p.both(sid(1), 0, random_hidden(4, E, 1));
+    p.both(sid(2), 0, random_hidden(4, E, 2));
+    p.both(sid(3), 0, random_hidden(4, E, 3));
+    p.both(sid(4), 0, random_hidden(4, E, 4));
+    const std::vector<float> huge(size_t(2) * E, 65504.0f);
+    std::vector<Client::BatchEntry> es = {
+        {sid(1), 4, random_hidden(1, E, 11)},            // ok
+        {sid(9), 0, random_hidden(1, E, 12)},            // unknown session
+        {sid(2), 5, random_hidden(1, E, 13)},            // pos > len
+        {sid(3), 2, huge, true},                          // non-finite result (regenerate)
+        {sid(4), 4, random_hidden(13, E, 14)},           // n_ctx overflow
+        {sid(1), 5, random_hidden(1, E, 15)},            // duplicate session
+        {sid(2), 4, random_hidden(1, 32, 16), false, 32},  // wrong n_embd
+    };
+    const auto got = p.bat.forward_batch(es);
+    const uint32_t want_code[] = {0, 2, 3, 3, 5, 3, 3};
+    for (size_t i = 0; i < es.size(); ++i) {
+        CHECK_MSG(got[i].code == want_code[i], "entry " + std::to_string(i) + ": " + got[i].message);
+    }
+    CHECK(got[3].message.find("not finite") != std::string::npos);
+    CHECK(got[5].message.find("more than once") != std::string::npos);
+    check_close(p.seq.forward(sid(1), 4, es[0].x), got[0].y, "good entry");
+    // Every failed entry left its session as it was: length 4, same cache.
+    for (uint8_t s = 2; s <= 4; ++s) {
+        CHECK(err_of(p.bat.forward_raw(sid(s), 5, random_hidden(1, E, 20))) == 3);
+        const auto x = random_hidden(2, E, 30u + s);
+        check_close(p.seq.forward(sid(s), 4, x), p.bat.forward(sid(s), 4, x),
+                    "session " + std::to_string(s) + " unchanged");
+    }
+    // A batch where every entry fails is still a TENSOR_BATCH.
+    const auto all_bad = p.bat.forward_batch({{sid(42), 0, random_hidden(1, E, 1)}});
+    CHECK(all_bad.size() == 1 && all_bad[0].code == 2);
+}
+
+TEST(forward_batch_frame_errors) {
+    Client h;
+    h.hello();
+    const uint32_t E = h.load(model("tiny-f32.gguf"), 0);
+    // Head mode: NOT_SUPPORTED for the whole frame.
+    Response r = h.forward_batch_raw({{sid(1), 0, random_hidden(1, E, 1)}});
+    CHECK(err_of(r) == 4);
+    // Response would exceed max-frame (worst case counts error messages).
+    Client c(8192);
+    c.hello();
+    c.load(model("tiny-f32.gguf"), 1, 0, 4);
+    c.open(sid(1), 64);
+    std::vector<Client::BatchEntry> es;
+    for (uint8_t i = 0; i < 8; ++i) es.push_back({sid(uint8_t(i + 1)), 0, random_hidden(1, E, i)});
+    CHECK(err_of(c.forward_batch_raw(es)) == 5);
+    // Nothing ran: session 1 is still empty.
+    CHECK(err_of(c.forward_raw(sid(1), 1, random_hidden(1, E, 1))) == 3);
+    // Malformed payload: n_entries 0.
+    Payload p;
+    p.u32(0);
+    CHECK(err_of(c.call(MsgType::ForwardBatch, p)) == 3);
+}
+
 int main(int argc, char** argv) { return cstest::run_all(argc, argv); }

@@ -99,7 +99,9 @@ bool read_session(Reader& r, SessionId& out) {
     return true;
 }
 
-bool read_tensor(Reader& r, TensorView& t, ParseError& err) {
+// `exact`: the tensor must end at the end of the payload (FORWARD,
+// LOGITS); otherwise it is followed by more entries (FORWARD_BATCH).
+bool read_tensor(Reader& r, TensorView& t, ParseError& err, bool exact = true) {
     uint8_t dtype = 0;
     if (!r.get(dtype)) {
         err = bad("tensor: truncated header");
@@ -131,7 +133,7 @@ bool read_tensor(Reader& r, TensorView& t, ParseError& err) {
     }
     t.dtype = static_cast<DType>(dtype);
     const uint64_t n_bytes = uint64_t(t.n_tokens) * t.n_embd * dtype_size(t.dtype);
-    if (n_bytes != r.remaining()) {
+    if (exact ? n_bytes != r.remaining() : n_bytes > r.remaining()) {
         err = bad("tensor: data size does not match n_tokens * n_embd");
         return false;
     }
@@ -281,6 +283,28 @@ ParseResult parse_request(uint16_t type, std::span<const uint8_t> payload) {
             if (!read_session(r, q.session) || !r.get(q.pos)) return bad("FORWARD: truncated");
             if (!read_tensor(r, q.tensor, err)) return err;
             return Request{q};
+        }
+
+        case MsgType::ForwardBatch: {
+            ForwardBatchReq q;
+            uint32_t n = 0;
+            if (!r.get(n)) return bad("FORWARD_BATCH: truncated");
+            if (n == 0 || n > kMaxBatchEntries) {
+                return bad("FORWARD_BATCH: n_entries must be in 1.." +
+                           std::to_string(kMaxBatchEntries));
+            }
+            q.entries.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                ForwardReq& e = q.entries[i];
+                if (!read_session(r, e.session) || !r.get(e.pos))
+                    return bad("FORWARD_BATCH: truncated entry " + std::to_string(i));
+                if (!read_tensor(r, e.tensor, err, false)) {
+                    err.message = "FORWARD_BATCH entry " + std::to_string(i) + ": " + err.message;
+                    return err;
+                }
+            }
+            if (!r.at_end()) return trailing();
+            return Request{std::move(q)};
         }
 
         case MsgType::Logits: {
@@ -551,6 +575,41 @@ std::vector<uint8_t> encode_logits_ok(uint64_t id, uint32_t n_rows, uint32_t n_v
     w.u32(n_rows);
     w.u32(n_vocab);
     w.f32_array(data, n);
+    return std::move(w).finish();
+}
+
+std::vector<uint8_t> encode_tensor_batch(uint64_t id, std::span<const BatchResult> results) {
+    FrameWriter w(MsgType::TensorBatch, id);
+    size_t bytes = 4;
+    for (const auto& e : results) bytes += 4 + (e.ok() ? 12 + e.data.size() * dtype_size(e.dtype) : 4 + e.message.size());
+    w.reserve(bytes);
+    w.u32(static_cast<uint32_t>(results.size()));
+    for (const auto& e : results) {
+        w.u32(static_cast<uint32_t>(e.code));
+        if (!e.ok()) {
+            std::string_view m = std::string_view(e.message).substr(0, kMaxErrorMessage);
+            std::string safe;
+            if (!valid_utf8(m)) {
+                for (char c : m) safe.push_back((static_cast<unsigned char>(c) < 0x80) ? c : '?');
+                m = safe;
+            }
+            w.str(m);
+            continue;
+        }
+        w.u8(static_cast<uint8_t>(e.dtype));
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.u32(e.n_tokens);
+        w.u32(e.n_embd);
+        if (e.dtype == DType::F32) {
+            w.f32_array(e.data.data(), e.data.size());
+        } else {
+            std::vector<uint16_t> h(e.data.size());
+            for (size_t i = 0; i < h.size(); ++i) h[i] = f32_to_f16(e.data[i]);
+            w.raw(h.data(), h.size() * 2);
+        }
+    }
     return std::move(w).finish();
 }
 

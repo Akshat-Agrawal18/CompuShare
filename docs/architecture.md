@@ -84,6 +84,26 @@ If no other provider serves exactly that range, it plans a new route and
 replays every token so far through it. A `pos` smaller than the session
 length truncates the KV cache, which also serves regeneration.
 
+## Throughput: batching and speculative decoding
+
+See [0003](decisions/0003-throughput-batching-speculative.md).
+
+- **Providers batch.** Steps from concurrent sessions are queued and sent to
+  `cs-engine` as one `FORWARD_BATCH` of up to 16 entries and
+  `batch_max_rows` rows. Row-wise work runs once over all rows, and
+  attention runs per session against its own KV cache. The scheduler takes
+  the oldest step first, then one step per peer in turn, so a busy peer
+  cannot starve the others. It waits up to `batch_window_ms` for more steps,
+  but only when other sessions were active in the last second. If one entry
+  fails, only that session's KV cache is rolled back.
+- **Consumers can speculate.** With `[consumer] draft_model` set, a small
+  local model with the same tokenizer drafts `k` tokens. The chain then
+  checks all `k + 1` rows in one pass. Accepted tokens cost one round trip
+  between them. Rejected rows are dropped by the next step's smaller `pos`,
+  on the providers and on the draft engine. Greedy output is identical to
+  plain decoding. With sampling, the acceptance rule keeps the target
+  model's distribution.
+
 ## Process model
 
 ```

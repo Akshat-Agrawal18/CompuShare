@@ -245,6 +245,72 @@ public:
         return tensor_of(r);
     }
 
+    struct BatchEntry {
+        cs::proto::SessionId s{};
+        uint32_t pos = 0;
+        std::vector<float> x;
+        bool f16 = false;
+        uint32_t n_embd = 0;  // 0 = the model's
+    };
+    struct BatchOut {
+        uint32_t code = 0;
+        std::string message;
+        std::vector<float> y;
+    };
+
+    Response forward_batch_raw(const std::vector<BatchEntry>& es) {
+        Payload p;
+        p.u32(static_cast<uint32_t>(es.size()));
+        for (const auto& e : es) {
+            const uint32_t ne = e.n_embd != 0 ? e.n_embd : n_embd_;
+            const auto n = static_cast<uint32_t>(e.x.size() / ne);
+            p.session(e.s).u32(e.pos);
+            if (e.f16) p.tensor_f16(e.x, n, ne);
+            else p.tensor_f32(e.x, n, ne);
+        }
+        return call(MsgType::ForwardBatch, p);
+    }
+
+    // Decodes TENSOR_BATCH strictly.
+    std::vector<BatchOut> forward_batch(const std::vector<BatchEntry>& es) {
+        Response r = forward_batch_raw(es);
+        CHECK_MSG(!r.is_error(), r.error_message());
+        CHECK(r.type == static_cast<uint16_t>(MsgType::TensorBatch));
+        const uint32_t n = r.at<uint32_t>(0);
+        CHECK(n == es.size());
+        size_t off = 4;
+        std::vector<BatchOut> out(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            out[i].code = r.at<uint32_t>(off);
+            off += 4;
+            if (out[i].code != 0) {
+                const uint32_t len = r.at<uint32_t>(off);
+                CHECK(off + 4 + len <= r.payload.size());
+                out[i].message.assign(reinterpret_cast<const char*>(r.payload.data() + off + 4), len);
+                off += 4 + len;
+                continue;
+            }
+            const uint8_t dtype = r.payload.at(off);
+            CHECK(r.payload.at(off + 1) == 0 && r.payload.at(off + 2) == 0 && r.payload.at(off + 3) == 0);
+            const uint32_t nt = r.at<uint32_t>(off + 4);
+            const uint32_t ne = r.at<uint32_t>(off + 8);
+            CHECK(nt * ne == es[i].x.size() && (dtype == 1) == es[i].f16);
+            off += 12;
+            out[i].y.resize(size_t(nt) * ne);
+            for (size_t j = 0; j < out[i].y.size(); ++j) {
+                if (dtype == 0) {
+                    out[i].y[j] = r.at<float>(off);
+                    off += 4;
+                } else {
+                    out[i].y[j] = cs::proto::f16_to_f32(r.at<uint16_t>(off));
+                    off += 2;
+                }
+            }
+        }
+        CHECK(off == r.payload.size());
+        return out;
+    }
+
     std::vector<float> embed(const std::vector<int32_t>& ids) {
         Payload p;
         p.u32(static_cast<uint32_t>(ids.size()));

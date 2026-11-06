@@ -162,6 +162,11 @@ pub struct ProviderSection {
     pub kv_budget_mib: u64,
     /// Idle session timeout, seconds.
     pub idle_timeout_secs: u64,
+    /// How long a step waits for steps of other sessions to batch with,
+    /// milliseconds (0: batch only what queues while the engine is busy).
+    pub batch_window_ms: u64,
+    /// Most token rows in one engine batch.
+    pub batch_max_rows: u32,
 }
 
 impl Default for ProviderSection {
@@ -172,6 +177,8 @@ impl Default for ProviderSection {
             n_ctx_max: 4096,
             kv_budget_mib: 4096,
             idle_timeout_secs: 300,
+            batch_window_ms: 2,
+            batch_max_rows: 512,
         }
     }
 }
@@ -190,6 +197,11 @@ pub struct ConsumerSection {
     /// Chat template override (`chatml`, `llama3`, `llama2`, `zephyr`,
     /// `plain`).
     pub chat_template: Option<String>,
+    /// A small local GGUF with the same vocabulary and tokenizer as the
+    /// served model, for speculative decoding. Off when absent.
+    pub draft_model: Option<PathBuf>,
+    /// Draft tokens per step to start with; adapts within 1..=8.
+    pub draft_tokens: u32,
 }
 
 impl Default for ConsumerSection {
@@ -199,6 +211,8 @@ impl Default for ConsumerSection {
             audit_tolerance: 0.02,
             max_context: 8192,
             chat_template: None,
+            draft_model: None,
+            draft_tokens: 4,
         }
     }
 }

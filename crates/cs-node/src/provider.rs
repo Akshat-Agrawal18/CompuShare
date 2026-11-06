@@ -13,8 +13,17 @@
 //!
 //! Network session ids are random and distinct from the engine session ids,
 //! so peers never name engine state directly. Idle sessions are evicted.
+//!
+//! Validated steps go through a small scheduler: steps of different
+//! sessions that arrive while the engine is busy, or within
+//! [`ProviderConfig::batch_window`] of each other, run as one engine batch
+//! (`FORWARD_BATCH`) of up to [`ProviderConfig::batch_max_rows`] rows. Each
+//! batch takes the oldest waiting step first and then one step per peer in
+//! turn, so a peer with many sessions cannot crowd others out; per-peer row
+//! budgets are charged before a step is queued, exactly as without
+//! batching.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -28,12 +37,13 @@ use cs_proto::forward::{ForwardRequest, ForwardResponse};
 use cs_proto::session::{MAX_SESSION_CTX, SessionRequest, SessionResponse};
 use cs_proto::{
     Backend, DType, ErrorCode, ErrorMsg, LayerRange, ManifestId, PeerKey, SessionId, SwarmId,
+    Tensor,
 };
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, oneshot};
 
 use crate::chunks::ChunkServer;
-use crate::engine::{BlockEngine, EngineFailure};
+use crate::engine::{BatchStep, BlockEngine, EngineFailure};
 use crate::random_bytes;
 
 /// Provider limits.
@@ -65,10 +75,26 @@ pub struct ProviderConfig {
     pub peer_rows_per_sec: f64,
     /// Burst size of that bucket, in rows.
     pub peer_rows_burst: f64,
+    /// How long the first step of a batch waits for steps of other
+    /// sessions, when other sessions were active recently. Zero batches only
+    /// the steps that queue up while the engine is busy.
+    pub batch_window: Duration,
+    /// Most token rows in one engine batch (a single larger step still runs,
+    /// alone).
+    pub batch_max_rows: u32,
 }
 
 /// Default for [`ProviderConfig::max_rows_per_forward`].
 pub const DEFAULT_MAX_ROWS_PER_FORWARD: u32 = 512;
+/// Default for [`ProviderConfig::batch_window`].
+pub const DEFAULT_BATCH_WINDOW: Duration = Duration::from_millis(2);
+/// Default for [`ProviderConfig::batch_max_rows`].
+pub const DEFAULT_BATCH_MAX_ROWS: u32 = 512;
+/// Most sessions in one engine batch (the engine computes up to 16 in one
+/// graph).
+pub const BATCH_MAX_ENTRIES: usize = 16;
+/// A session counts as active (worth waiting for) this long after a step.
+const ACTIVE_FOR: Duration = Duration::from_secs(1);
 
 impl ProviderConfig {
     /// Defaults for a range.
@@ -87,6 +113,8 @@ impl ProviderConfig {
             peer_rows_per_sec: 256.0,
             // A full prompt plus one failover replay of it.
             peer_rows_burst: f64::from(n_ctx_max.max(1)) * 2.0,
+            batch_window: DEFAULT_BATCH_WINDOW,
+            batch_max_rows: DEFAULT_BATCH_MAX_ROWS,
         }
     }
 }
@@ -121,6 +149,10 @@ pub struct ProviderMetrics {
     pub engine_restarts: AtomicU64,
     /// Chunks served.
     pub chunks_served: AtomicU64,
+    /// Engine batches that held more than one session's step.
+    pub forward_batches: AtomicU64,
+    /// Steps that ran in such batches.
+    pub batched_steps: AtomicU64,
 }
 
 /// A point-in-time copy of [`ProviderMetrics`].
@@ -146,6 +178,10 @@ pub struct MetricsSnapshot {
     pub engine_restarts: u64,
     /// See [`ProviderMetrics`].
     pub chunks_served: u64,
+    /// See [`ProviderMetrics`].
+    pub forward_batches: u64,
+    /// See [`ProviderMetrics`].
+    pub batched_steps: u64,
 }
 
 impl ProviderMetrics {
@@ -163,6 +199,8 @@ impl ProviderMetrics {
             tokens_processed: g(&self.tokens_processed),
             engine_restarts: g(&self.engine_restarts),
             chunks_served: g(&self.chunks_served),
+            forward_batches: g(&self.forward_batches),
+            batched_steps: g(&self.batched_steps),
         }
     }
 }
@@ -205,7 +243,10 @@ pub struct ProviderService {
     cfg: ProviderConfig,
     engine: Arc<dyn BlockEngine>,
     sessions: Mutex<Sessions>,
-    metrics: ProviderMetrics,
+    metrics: Arc<ProviderMetrics>,
+    batcher: Arc<Batcher>,
+    /// Highest engine generation whose restart was counted.
+    restarts_seen: AtomicU64,
     draining: AtomicBool,
     seq: AtomicU64,
     /// Measured tokens per second (single session decode), f32 bits.
@@ -254,11 +295,22 @@ impl ProviderService {
         if cfg.n_ctx_max == 0 || cfg.n_ctx_max > MAX_SESSION_CTX {
             return Err("n_ctx_max out of range".into());
         }
+        let metrics = Arc::new(ProviderMetrics::default());
+        let batcher = Arc::new(Batcher {
+            engine: engine.clone(),
+            metrics: metrics.clone(),
+            window: cfg.batch_window,
+            max_rows: cfg.batch_max_rows.max(1),
+            queue: std::sync::Mutex::new(Queue::default()),
+            arrived: Notify::new(),
+        });
         Ok(Self {
+            restarts_seen: AtomicU64::new(engine.generation()),
             cfg,
             engine,
             sessions: Mutex::new(Sessions::default()),
-            metrics: ProviderMetrics::default(),
+            metrics,
+            batcher,
             draining: AtomicBool::new(false),
             // Start sequence numbers at the current time so that a restarted
             // provider's records replace its older ones.
@@ -518,9 +570,10 @@ impl ProviderService {
                 ),
             ));
         }
-        let (engine_id, generation) = {
+        let ((engine_id, generation), others) = {
             let mut s = self.sessions.lock().await;
             let gen_now = self.engine.generation();
+            let s = &mut *s;
             let Some(x) = s.map.get_mut(&req.session_id) else {
                 return reject(err(ErrorCode::NotFound, "no such session"));
             };
@@ -569,11 +622,19 @@ impl ProviderService {
             x.in_flight = true;
             x.next_step += 1;
             x.last_used = Instant::now();
-            (x.engine_id, x.generation)
+            let ids = (x.engine_id, x.generation);
+            // Wait for company only when another session may send soon.
+            let others = s.map.iter().any(|(id, o)| {
+                *id != req.session_id && !o.in_flight && o.last_used.elapsed() < ACTIVE_FOR
+            });
+            (ids, others)
         };
-        let started = Instant::now();
-        let res = self.engine.forward(engine_id, req.pos, t).await;
-        let took = started.elapsed();
+        let step = BatchStep {
+            id: engine_id,
+            pos: req.pos,
+            input: t.clone(),
+        };
+        let (res, took) = self.batcher.submit(peer.peer_id, step, others).await;
         let mut s = self.sessions.lock().await;
         match res {
             Ok(out)
@@ -613,7 +674,11 @@ impl ProviderService {
                 inc(&self.metrics.forwards_failed);
                 let (msg, close) = match &e {
                     EngineFailure::Crashed(_) => {
-                        inc(&self.metrics.engine_restarts);
+                        // Every step of a batch sees the same restart.
+                        let g = self.engine.generation();
+                        if self.restarts_seen.fetch_max(g, Ordering::SeqCst) < g {
+                            inc(&self.metrics.engine_restarts);
+                        }
                         // Every session is gone after a restart.
                         s.map.clear();
                         (
@@ -752,6 +817,173 @@ impl ProviderService {
     /// Whether the service is draining.
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Relaxed)
+    }
+}
+
+/// A queued step and where its result goes.
+struct Job {
+    peer: PeerId,
+    step: BatchStep,
+    tx: oneshot::Sender<(Result<Tensor, EngineFailure>, Duration)>,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// A drain task is running.
+    running: bool,
+}
+
+/// Collects concurrent steps into engine batches.
+struct Batcher {
+    engine: Arc<dyn BlockEngine>,
+    metrics: Arc<ProviderMetrics>,
+    window: Duration,
+    max_rows: u32,
+    queue: std::sync::Mutex<Queue>,
+    arrived: Notify,
+}
+
+/// Which queued steps (peer, rows) go into the next batch, as indices in
+/// queue order: the oldest step always (so nothing starves), then rounds of
+/// one step per peer in arrival order while they fit `max_rows` and
+/// `max_entries`.
+fn pick_batch(jobs: &[(PeerId, u32)], max_rows: u32, max_entries: usize) -> Vec<usize> {
+    let Some((first_peer, first_rows)) = jobs.first() else {
+        return Vec::new();
+    };
+    let mut taken = vec![false; jobs.len()];
+    taken[0] = true;
+    let mut picked = vec![0];
+    let mut rows = *first_rows;
+    let mut per_peer: HashMap<PeerId, usize> = HashMap::from([(*first_peer, 1)]);
+    'rounds: for round in 0..jobs.len() {
+        for (i, (peer, n)) in jobs.iter().enumerate() {
+            if picked.len() >= max_entries {
+                break 'rounds;
+            }
+            let c = per_peer.get(peer).copied().unwrap_or(0);
+            if taken[i] || c != round || rows.saturating_add(*n) > max_rows {
+                continue;
+            }
+            taken[i] = true;
+            picked.push(i);
+            rows += n;
+            per_peer.insert(*peer, c + 1);
+        }
+    }
+    picked.sort_unstable();
+    picked
+}
+
+impl Batcher {
+    /// Queue a step and wait for its result and the engine time it took.
+    /// `wait`: the first step of a batch may wait for others.
+    async fn submit(
+        self: &Arc<Self>,
+        peer: PeerId,
+        step: BatchStep,
+        wait: bool,
+    ) -> (Result<Tensor, EngineFailure>, Duration) {
+        let (tx, rx) = oneshot::channel();
+        let start = match self.queue.lock() {
+            Ok(mut q) => {
+                q.jobs.push_back(Job { peer, step, tx });
+                !std::mem::replace(&mut q.running, true)
+            }
+            Err(_) => {
+                return (
+                    Err(EngineFailure::Crashed("batch queue poisoned".into())),
+                    Duration::ZERO,
+                );
+            }
+        };
+        if start {
+            // A task, so that a caller that goes away cannot strand the
+            // steps of others.
+            tokio::spawn(self.clone().drain(wait));
+        } else {
+            self.arrived.notify_one();
+        }
+        rx.await.unwrap_or_else(|_| {
+            (
+                Err(EngineFailure::Crashed("batch scheduler stopped".into())),
+                Duration::ZERO,
+            )
+        })
+    }
+
+    fn queued(&self) -> (usize, u32) {
+        self.queue.lock().map_or((0, 0), |q| {
+            (
+                q.jobs.len(),
+                q.jobs.iter().map(|j| j.step.input.n_tokens()).sum(),
+            )
+        })
+    }
+
+    async fn drain(self: Arc<Self>, wait: bool) {
+        if wait && !self.window.is_zero() {
+            let deadline = tokio::time::Instant::now() + self.window;
+            loop {
+                let (n, rows) = self.queued();
+                if n >= BATCH_MAX_ENTRIES || rows >= self.max_rows {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, self.arrived.notified())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        loop {
+            let batch: Vec<Job> = {
+                let Ok(mut q) = self.queue.lock() else { return };
+                if q.jobs.is_empty() {
+                    q.running = false;
+                    return;
+                }
+                let shape: Vec<(PeerId, u32)> = q
+                    .jobs
+                    .iter()
+                    .map(|j| (j.peer, j.step.input.n_tokens()))
+                    .collect();
+                let pick = pick_batch(&shape, self.max_rows, BATCH_MAX_ENTRIES);
+                let mut rest = VecDeque::with_capacity(q.jobs.len() - pick.len());
+                let mut out = Vec::with_capacity(pick.len());
+                for (i, j) in q.jobs.drain(..).enumerate() {
+                    if pick.binary_search(&i).is_ok() {
+                        out.push(j);
+                    } else {
+                        rest.push_back(j);
+                    }
+                }
+                q.jobs = rest;
+                out
+            };
+            let (steps, txs): (Vec<BatchStep>, Vec<_>) =
+                batch.into_iter().map(|j| (j.step, j.tx)).unzip();
+            if steps.len() > 1 {
+                inc(&self.metrics.forward_batches);
+                self.metrics
+                    .batched_steps
+                    .fetch_add(steps.len() as u64, Ordering::Relaxed);
+            }
+            let started = Instant::now();
+            let mut results = self.engine.forward_batch(&steps).await;
+            let took = started.elapsed();
+            results.resize_with(steps.len(), || {
+                Err(EngineFailure::Crashed(
+                    "engine returned too few results".into(),
+                ))
+            });
+            for (tx, r) in txs.into_iter().zip(results) {
+                let _ = tx.send((r, took));
+            }
+            // Steps that queued during the compute go next, without waiting.
+        }
     }
 }
 
@@ -923,6 +1155,8 @@ mod tests {
         /// Refuse f16 sessions.
         no_f16: AtomicBool,
         generation: AtomicU64,
+        /// Sizes of the forward_batch calls.
+        batches: std::sync::Mutex<Vec<usize>>,
     }
 
     /// Engine-side session limit of the fake, like `max_sessions` in LOAD.
@@ -969,6 +1203,14 @@ mod tests {
             }
             let v: Vec<f32> = input.to_f32().iter().map(|x| x + 4.0).collect();
             Ok(Tensor::from_f32(input.n_tokens(), input.n_embd(), &v).unwrap())
+        }
+        async fn forward_batch(&self, steps: &[BatchStep]) -> Vec<Result<Tensor, EngineFailure>> {
+            self.batches.lock().unwrap().push(steps.len());
+            let mut out = Vec::new();
+            for st in steps {
+                out.push(self.forward(st.id, st.pos, &st.input).await);
+            }
+            out
         }
         async fn close_session(&self, id: [u8; 16]) -> Result<(), EngineFailure> {
             self.sessions.lock().unwrap().remove(&id);
@@ -1131,6 +1373,86 @@ mod tests {
             run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code,
             ErrorCode::NotFound
         );
+    }
+
+    fn filled(id: SessionId, step: u64, pos: u32, rows: u32, v: f32) -> ForwardRequest {
+        ForwardRequest {
+            session_id: id,
+            step,
+            pos,
+            tensor: Tensor::from_f32(rows, 4, &vec![v; (rows * 4) as usize]).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_sessions_are_batched() {
+        let e = Arc::new(FakeBlocks::default());
+        let mut cfg = ProviderConfig::new(ManifestId([1; 32]), LayerRange::new(0, 4).unwrap(), 64);
+        cfg.max_sessions = 3;
+        cfg.total_ctx_budget = 192;
+        cfg.batch_window = Duration::from_millis(200);
+        let s = Arc::new(ProviderService::new(cfg, e.clone(), None).unwrap());
+        let (a, b) = (peer(1), peer(2));
+        let ids = [
+            open(&s, &a, 16).await.unwrap(),
+            open(&s, &a, 16).await.unwrap(),
+            open(&s, &b, 16).await.unwrap(),
+        ];
+        let owners = [&a, &a, &b];
+        // Three sessions step at once: one engine batch, each gets its own
+        // rows back (input value k + 4 blocks).
+        let futs = (0..3).map(|k| {
+            let (s, p, id) = (s.clone(), owners[k].clone(), ids[k]);
+            async move { run(&s, &p, filled(id, 0, 0, 1 + k as u32, k as f32 * 10.0)).await }
+        });
+        let outs = futures::future::join_all(futs).await;
+        for (k, o) in outs.into_iter().enumerate() {
+            let t = o.unwrap();
+            assert_eq!(t.n_tokens(), 1 + k as u32);
+            assert!(t.to_f32().iter().all(|v| *v == k as f32 * 10.0 + 4.0));
+        }
+        assert_eq!(*e.batches.lock().unwrap(), vec![3]);
+        let m = s.metrics().snapshot();
+        assert_eq!(
+            (m.forward_batches, m.batched_steps, m.forwards_ok),
+            (1, 3, 3)
+        );
+        // Sessions advanced normally: the next steps continue at the new length.
+        let futs = (0..3).map(|k| {
+            let (s, p, id) = (s.clone(), owners[k].clone(), ids[k]);
+            async move { run(&s, &p, filled(id, 1, 1 + k as u32, 1, 1.0)).await }
+        });
+        for o in futures::future::join_all(futs).await {
+            assert_eq!(o.unwrap().to_f32(), vec![5.0; 4]);
+        }
+        // A lone session does not wait for the window.
+        let e2 = Arc::new(FakeBlocks::default());
+        let mut cfg = ProviderConfig::new(ManifestId([1; 32]), LayerRange::new(0, 4).unwrap(), 64);
+        cfg.batch_window = Duration::from_secs(30);
+        let s2 = ProviderService::new(cfg, e2.clone(), None).unwrap();
+        let id = open(&s2, &a, 8).await.unwrap();
+        let t0 = Instant::now();
+        run(&s2, &a, fwd(id, 0, 0, 1, 4)).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn batch_picking_is_fair_and_bounded() {
+        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        // Peer a queued four steps before b and c queued one each.
+        let q = [(a, 1), (a, 1), (a, 1), (a, 1), (b, 1), (c, 1)];
+        // Room for three: the oldest, then one per other peer.
+        assert_eq!(pick_batch(&q, 3, 16), vec![0, 4, 5]);
+        assert_eq!(pick_batch(&q, 100, 4), vec![0, 1, 4, 5]);
+        assert_eq!(pick_batch(&q, 100, 16), vec![0, 1, 2, 3, 4, 5]);
+        // The oldest step always runs, even when larger than the cap.
+        assert_eq!(pick_batch(&[(b, 900), (a, 1)], 512, 16), vec![0]);
+        // Steps that do not fit are skipped, smaller later ones still go.
+        assert_eq!(
+            pick_batch(&[(a, 300), (b, 300), (c, 100)], 512, 16),
+            vec![0, 2]
+        );
+        assert!(pick_batch(&[], 10, 10).is_empty());
     }
 
     #[tokio::test]

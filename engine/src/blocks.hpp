@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "compute.hpp"
@@ -34,6 +35,9 @@ public:
     // The cells beyond the session length are zeroed or stale but finite,
     // and get exactly zero weight after the softmax.
     static constexpr uint32_t kKvPad = 256;
+    // Most sessions in one batched graph. FORWARD_BATCH entries beyond it
+    // (or beyond kUbatch rows) go into further graphs.
+    static constexpr uint32_t kMaxGraphEntries = 16;
 
     BlocksModel(const GgufFile& f, const HParams& hp, uint32_t layer_start, uint32_t layer_end,
                 const BlocksLimits& limits, Compute& compute);
@@ -60,7 +64,30 @@ public:
     void forward(const proto::SessionId& id, uint32_t pos, const float* in, uint32_t n_tokens,
                  float* out, const std::function<void()>& validate = {});
 
-    static size_t graph_nodes_for(uint32_t n_layers) { return 64u * n_layers + 256u; }
+    // One FORWARD_BATCH entry. `in`/`out` as for forward(). On return
+    // `code` is 0 (success) or the proto::ErrorCode of this entry's failure,
+    // with `message`.
+    struct BatchItem {
+        proto::SessionId id{};
+        uint32_t pos = 0;
+        const float* in = nullptr;
+        uint32_t n_tokens = 0;
+        float* out = nullptr;
+        std::function<void()> validate;
+        uint32_t code = 0;
+        std::string message;
+    };
+
+    // Runs every item whose `code` is 0, rows of different sessions in one
+    // graph (each with its own KV view and causal mask) where they fit.
+    // Every item succeeds or fails on its own with forward()'s semantics,
+    // including the rollback: a failed item leaves its session exactly as
+    // before. Session ids must be distinct.
+    void forward_batch(std::vector<BatchItem>& items);
+
+    static size_t graph_nodes_for(uint32_t n_layers) {
+        return (64u + 24u * kMaxGraphEntries) * n_layers + 256u;
+    }
     static size_t tensors_for(uint32_t n_layers) { return 24u * n_layers + 4u; }
 
 private:
@@ -88,6 +115,18 @@ private:
     void load_cells(Session& s, uint32_t lo, uint32_t hi, const std::vector<uint8_t>& b) const;
     void zero_cells(Session& s, uint32_t lo, uint32_t hi) const;
     void run_ubatch(Session& s, uint32_t pos, const float* in, uint32_t n, float* out);
+    // FORWARD's argument checks (BAD_ARG / BUDGET).
+    void check_step(const Session& s, uint32_t pos, uint32_t n_tokens) const;
+    struct Pending {
+        BatchItem* item = nullptr;
+        Session* s = nullptr;
+        uint32_t old_len = 0, end = 0, keep_hi = 0;
+        std::vector<uint8_t> saved;
+    };
+    void run_group(std::vector<Pending>& group);
+    void rollback(Pending& p) const;
+    // One graph over several sessions' rows (sum of rows <= kUbatch).
+    void run_graph(std::vector<Pending>& group);
 
     HParams hp_;
     uint32_t layer_start_, layer_end_;

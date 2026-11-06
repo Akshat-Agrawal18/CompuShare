@@ -145,6 +145,67 @@ async fn blocks_forward_and_sessions() {
 }
 
 #[tokio::test]
+async fn forward_batch_per_entry_results() {
+    use cs_engine_host::BatchEntry;
+    let m = model_file();
+    let mut e = blocks_engine(None, &m).await;
+    e.open_session([2; 16], 8).await.unwrap();
+    let entry = |id: u8, pos: u32, n: u32| BatchEntry {
+        id: [id; 16],
+        pos,
+        tensor: hidden(n),
+    };
+    let r = e
+        .forward_batch(&[entry(1, 0, 2), entry(9, 0, 1), entry(2, 0, 30)])
+        .await
+        .unwrap();
+    assert!(
+        r[0].as_ref()
+            .unwrap()
+            .to_f32()
+            .iter()
+            .all(|v| (*v - 3.5).abs() < 1e-6)
+    );
+    let code = |x: &Result<Tensor, EngineError>| match x {
+        Err(EngineError::Engine { code, .. }) => Some(*code),
+        _ => None,
+    };
+    assert_eq!(code(&r[1]), Some(EngineErrorCode::BadState));
+    assert_eq!(code(&r[2]), Some(EngineErrorCode::Budget));
+    // The failed entry left session 2 empty: pos 1 is past its end.
+    let r = e
+        .forward_batch(&[entry(2, 1, 1), entry(1, 2, 1)])
+        .await
+        .unwrap();
+    assert_eq!(code(&r[0]), Some(EngineErrorCode::BadArg));
+    assert_eq!(r[1].as_ref().unwrap().n_tokens(), 1);
+    // Host-side checks: duplicates and empty batches never reach the engine.
+    assert!(matches!(
+        e.forward_batch(&[entry(1, 2, 1), entry(1, 3, 1)]).await,
+        Err(EngineError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        e.forward_batch(&[]).await,
+        Err(EngineError::InvalidRequest(_))
+    ));
+    e.hello().await.unwrap();
+}
+
+#[tokio::test]
+async fn forward_batch_internal_error_kills_engine() {
+    let m = model_file();
+    let mut e = blocks_engine(Some("internal-forward"), &m).await;
+    let entry = cs_engine_host::BatchEntry {
+        id: [1; 16],
+        pos: 0,
+        tensor: hidden(1),
+    };
+    let err = e.forward_batch(&[entry]).await.unwrap_err();
+    assert!(err.is_fatal());
+    assert!(e.is_dead());
+}
+
+#[tokio::test]
 async fn host_side_validation_does_not_kill_engine() {
     let m = model_file();
     let mut e = blocks_engine(None, &m).await;

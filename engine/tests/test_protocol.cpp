@@ -204,6 +204,69 @@ TEST(forward_tensor_parse) {
     CHECK(is_err(bad(0, 0, 0x10000, 0x10000, 0), ErrorCode::BadArg));
 }
 
+TEST(forward_batch_parse) {
+    const std::vector<float> a = {1, 2, 3, 4, 5, 6}, b = {7, 8, 9};
+    Payload p;
+    p.u32(2);
+    p.session(sid(1)).u32(4).tensor_f32(a, 2, 3);
+    p.session(sid(2)).u32(0).tensor_f16(b, 1, 3);
+    const auto q = req<P::ForwardBatchReq>(parse(MsgType::ForwardBatch, p));
+    CHECK(q.entries.size() == 2);
+    CHECK(q.entries[0].session == sid(1) && q.entries[0].pos == 4);
+    CHECK(q.entries[0].tensor.n_tokens == 2 && q.entries[0].tensor.get(5) == 6.0f);
+    CHECK(q.entries[1].session == sid(2) && q.entries[1].tensor.dtype == P::DType::F16);
+    CHECK(q.entries[1].tensor.get(2) == 9.0f);
+
+    const auto with_n = [&](uint32_t n, size_t real) {
+        Payload x;
+        x.u32(n);
+        for (size_t i = 0; i < real; ++i) x.session(sid(1)).u32(0).tensor_f32(b, 1, 3);
+        return parse(MsgType::ForwardBatch, x);
+    };
+    CHECK(is_err(with_n(0, 0), ErrorCode::BadArg));
+    CHECK(is_err(with_n(P::kMaxBatchEntries + 1, P::kMaxBatchEntries + 1), ErrorCode::BadArg));
+    CHECK(std::holds_alternative<P::Request>(with_n(P::kMaxBatchEntries, P::kMaxBatchEntries)));
+    CHECK(is_err(with_n(3, 2), ErrorCode::BadArg));  // truncated
+    CHECK(is_err(with_n(1, 2), ErrorCode::BadArg));  // trailing entry
+    // A short tensor in the middle, a bad pad, a non-finite value.
+    Payload s;
+    s.u32(2).session(sid(1)).u32(0).u8(0).u8(0).u8(0).u8(0).u32(2).u32(3);
+    s.raw(b.data(), 12);
+    s.session(sid(2)).u32(0).tensor_f32(b, 1, 3);
+    CHECK(is_err(parse(MsgType::ForwardBatch, s), ErrorCode::BadArg));
+    Payload pd;
+    pd.u32(1).session(sid(1)).u32(0).u8(0).u8(1).u8(0).u8(0).u32(1).u32(3).raw(b.data(), 12);
+    CHECK(is_err(parse(MsgType::ForwardBatch, pd), ErrorCode::BadArg));
+    Payload nf;
+    nf.u32(1).session(sid(1)).u32(0).tensor_f32({1.0f, std::nanf(""), 2.0f}, 1, 3);
+    CHECK(is_err(parse(MsgType::ForwardBatch, nf), ErrorCode::BadArg));
+    // TENSOR_BATCH is engine -> host only.
+    CHECK(is_err(parse(MsgType::TensorBatch, Payload{}), ErrorCode::NotSupported));
+}
+
+TEST(tensor_batch_encoding) {
+    std::vector<P::BatchResult> r(2);
+    r[0].dtype = P::DType::F16;
+    r[0].n_tokens = 1;
+    r[0].n_embd = 2;
+    r[0].data = {1.5f, -2.0f};
+    r[1].code = ErrorCode::BadState;
+    r[1].message = std::string(2000, 'x');
+    const auto f = P::encode_tensor_batch(7, r);
+    uint32_t len = 0, n = 0, c0 = 0, c1 = 0, mlen = 0;
+    std::memcpy(&len, f.data() + 16, 4);
+    CHECK(len == f.size() - 24);
+    std::memcpy(&n, f.data() + 24, 4);
+    std::memcpy(&c0, f.data() + 28, 4);
+    CHECK(n == 2 && c0 == 0 && f[32] == 1);
+    uint16_t h = 0;
+    std::memcpy(&h, f.data() + 44, 2);
+    CHECK(P::f16_to_f32(h) == 1.5f);
+    std::memcpy(&c1, f.data() + 48, 4);
+    std::memcpy(&mlen, f.data() + 52, 4);
+    CHECK(c1 == 2 && mlen == P::kMaxErrorMessage && f.size() == 56 + mlen);
+}
+
 TEST(non_finite_rejected) {
     for (float v : {std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
                     std::numeric_limits<float>::quiet_NaN()}) {

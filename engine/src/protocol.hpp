@@ -20,6 +20,7 @@ inline constexpr size_t kHeaderSize = 24;
 inline constexpr uint32_t kDefaultMaxFrame = 268435456;  // 256 MiB
 inline constexpr uint32_t kMinMaxFrame = 4096;
 inline constexpr uint32_t kMaxStr = 1u << 20;  // 1 MiB
+inline constexpr uint32_t kMaxBatchEntries = 64;  // FORWARD_BATCH entries
 
 enum class MsgType : uint16_t {
     Hello = 1,
@@ -41,6 +42,8 @@ enum class MsgType : uint16_t {
     Stats = 19,
     StatsOk = 20,
     Shutdown = 21,
+    ForwardBatch = 23,
+    TensorBatch = 24,
     Error = 255,
 };
 
@@ -129,6 +132,9 @@ struct ForwardReq {
     uint32_t pos = 0;
     TensorView tensor;
 };
+struct ForwardBatchReq {
+    std::vector<ForwardReq> entries;  // 1..kMaxBatchEntries
+};
 struct LogitsReq {
     bool only_last = false;
     TensorView tensor;
@@ -140,7 +146,7 @@ struct StatsReq {};
 struct ShutdownReq {};
 
 using Request = std::variant<HelloReq, LoadReq, TokenizeReq, DetokenizeReq, EmbedReq,
-                             OpenSessionReq, ForwardReq, LogitsReq, CloseSessionReq, StatsReq,
+                             OpenSessionReq, ForwardReq, ForwardBatchReq, LogitsReq, CloseSessionReq, StatsReq,
                              ShutdownReq>;
 
 struct ParseError {
@@ -209,6 +215,19 @@ std::vector<uint8_t> encode_tensor(uint64_t request_id, DType dtype, uint32_t n_
                                    uint32_t n_embd, const float* data);
 std::vector<uint8_t> encode_logits_ok(uint64_t request_id, uint32_t n_rows, uint32_t n_vocab,
                                       const float* data);
+// One TENSOR_BATCH entry: an error (code != 0) or rows of n_embd floats.
+struct BatchResult {
+    ErrorCode code{};  // value 0 = ok
+    std::string message;
+    DType dtype = DType::F32;
+    uint32_t n_tokens = 0;
+    uint32_t n_embd = 0;
+    std::vector<float> data;
+    bool ok() const { return static_cast<uint32_t>(code) == 0; }
+};
+// Error messages (ERROR, TENSOR_BATCH entries) are cut to this many bytes.
+inline constexpr size_t kMaxErrorMessage = 1024;
+std::vector<uint8_t> encode_tensor_batch(uint64_t request_id, std::span<const BatchResult> results);
 std::vector<uint8_t> encode_stats_ok(uint64_t request_id, uint32_t sessions,
                                      uint64_t kv_bytes_used, uint64_t kv_bytes_budget,
                                      uint64_t requests_served);

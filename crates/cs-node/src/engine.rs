@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use cs_engine_host::{Engine, EngineError, EngineErrorCode, ModelInfo};
+use cs_engine_host::{BatchEntry, Engine, EngineError, EngineErrorCode, ModelInfo};
 use cs_proto::Tensor;
 use tokio::sync::Mutex;
 
@@ -57,6 +57,17 @@ pub struct BlockShape {
     pub n_embd: u32,
 }
 
+/// One session's step in a batch.
+#[derive(Debug, Clone)]
+pub struct BatchStep {
+    /// Engine session.
+    pub id: [u8; 16],
+    /// Position of the first row.
+    pub pos: u32,
+    /// Input hidden states.
+    pub input: Tensor,
+}
+
 /// A block-range engine.
 #[async_trait]
 pub trait BlockEngine: Send + Sync + 'static {
@@ -79,6 +90,17 @@ pub trait BlockEngine: Send + Sync + 'static {
         pos: u32,
         input: &Tensor,
     ) -> Result<Tensor, EngineFailure>;
+    /// Run several sessions' steps (distinct sessions), one result per step
+    /// in order, each with [`BlockEngine::forward`]'s semantics. Engines
+    /// that can compute them together override this; the default runs them
+    /// one after the other.
+    async fn forward_batch(&self, steps: &[BatchStep]) -> Vec<Result<Tensor, EngineFailure>> {
+        let mut out = Vec::with_capacity(steps.len());
+        for s in steps {
+            out.push(self.forward(s.id, s.pos, &s.input).await);
+        }
+        out
+    }
     /// Close a KV session.
     async fn close_session(&self, id: [u8; 16]) -> Result<(), EngineFailure>;
     /// Stop the engine.
@@ -133,6 +155,8 @@ pub trait HeadEngine: Send + Sync + 'static {
     async fn embed(&self, ids: &[i32]) -> Result<Tensor, EngineFailure>;
     /// Logits of the last row of `hidden`.
     async fn logits_last(&self, hidden: &Tensor) -> Result<Vec<f32>, EngineFailure>;
+    /// Logits of every row of `hidden`, one `n_vocab` row after another.
+    async fn logits_all(&self, hidden: &Tensor) -> Result<Vec<f32>, EngineFailure>;
 }
 
 struct Proc {
@@ -231,6 +255,43 @@ impl BlockEngine for ProcessBlocks {
         }
     }
 
+    async fn forward_batch(&self, steps: &[BatchStep]) -> Vec<Result<Tensor, EngineFailure>> {
+        if let [s] = steps {
+            return vec![self.forward(s.id, s.pos, &s.input).await];
+        }
+        let mut out = Vec::with_capacity(steps.len());
+        let mut e = self.p.engine.lock().await;
+        let mut crashed: Option<EngineFailure> = None;
+        for chunk in steps.chunks(cs_engine_host::codec::MAX_BATCH_ENTRIES) {
+            if let Some(f) = &crashed {
+                // A restart dropped every session: the rest fail the same way.
+                out.extend(chunk.iter().map(|_| Err(f.clone())));
+                continue;
+            }
+            let entries: Vec<BatchEntry> = chunk
+                .iter()
+                .map(|s| BatchEntry {
+                    id: s.id,
+                    pos: s.pos,
+                    tensor: s.input.clone(),
+                })
+                .collect();
+            match e.forward_batch(&entries).await {
+                Ok(results) => {
+                    out.extend(results.into_iter().map(|r| r.map_err(EngineFailure::from)))
+                }
+                Err(err) => {
+                    let f = self.p.fail(&mut e, err).await;
+                    out.extend(chunk.iter().map(|_| Err(f.clone())));
+                    if matches!(f, EngineFailure::Crashed(_)) {
+                        crashed = Some(f);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     async fn close_session(&self, id: [u8; 16]) -> Result<(), EngineFailure> {
         let mut e = self.p.engine.lock().await;
         match e.close_session(id).await {
@@ -305,6 +366,14 @@ impl HeadEngine for ProcessHead {
     async fn logits_last(&self, hidden: &Tensor) -> Result<Vec<f32>, EngineFailure> {
         let mut e = self.p.engine.lock().await;
         match e.logits(hidden, true).await {
+            Ok(l) => Ok(l.values),
+            Err(err) => Err(self.p.fail(&mut e, err).await),
+        }
+    }
+
+    async fn logits_all(&self, hidden: &Tensor) -> Result<Vec<f32>, EngineFailure> {
+        let mut e = self.p.engine.lock().await;
+        match e.logits(hidden, false).await {
             Ok(l) => Ok(l.values),
             Err(err) => Err(self.p.fail(&mut e, err).await),
         }

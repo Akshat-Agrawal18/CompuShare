@@ -1,7 +1,7 @@
 //! Node runtime: network start-up, engines, `provide`, and the consumer
 //! pipeline shared by `chat` and `serve`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +13,11 @@ use cs_net::{
 };
 use cs_node::chat::ChatTemplate;
 use cs_node::chunks::ChunkServer;
-use cs_node::engine::{ProcessBlocks, ProcessHead};
+use cs_node::engine::{HeadEngine, ProcessBlocks, ProcessHead};
 use cs_node::pipeline::{Pipeline, PipelineConfig, Transport};
 use cs_node::placement::choose_range;
 use cs_node::provider::{HandlerSlot, ProviderConfig, ProviderService, run_announcer, run_evictor};
+use cs_node::speculative::DraftModel;
 use cs_node::stats::LocalStats;
 use cs_proto::{LayerRange, ManifestId};
 
@@ -376,6 +377,8 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
     pcfg.max_sessions_per_peer = pc.max_sessions_per_peer.max(1);
     pcfg.total_ctx_budget = u64::from(pc.n_ctx_max) * u64::from(pcfg.max_sessions);
     pcfg.idle_timeout = Duration::from_secs(pc.idle_timeout_secs.max(5));
+    pcfg.batch_window = Duration::from_millis(pc.batch_window_ms.min(1000));
+    pcfg.batch_max_rows = pc.batch_max_rows.clamp(1, pcfg.max_rows_per_forward);
     let svc = Arc::new(
         ProviderService::new(pcfg, Arc::new(blocks), Some(chunks))
             .map_err(|e| anyhow::anyhow!(e))?,
@@ -491,7 +494,13 @@ pub async fn consumer(
     pc.audit_tolerance = cfg.consumer.audit_tolerance;
     pc.max_context = max_ctx;
     let transport: Arc<dyn Transport> = Arc::new(net.clone());
-    let pipeline = Arc::new(Pipeline::new(Arc::new(head), transport, stats.clone(), pc));
+    let head: Arc<dyn HeadEngine> = Arc::new(head);
+    let mut pipeline = Pipeline::new(head.clone(), transport, stats.clone(), pc);
+    if let Some(path) = &cfg.consumer.draft_model {
+        let draft = load_draft(&cfg, path, max_ctx, head.as_ref()).await?;
+        pipeline = pipeline.with_draft(Arc::new(draft));
+    }
+    let pipeline = Arc::new(pipeline);
     let template = cfg
         .consumer
         .chat_template
@@ -511,6 +520,62 @@ pub async fn consumer(
         template,
         stats,
     })
+}
+
+/// KV budget of the local draft engine.
+const DRAFT_KV_BUDGET: u64 = 1 << 30;
+
+/// Start the draft model (head plus all its blocks, in two sandboxed
+/// engines) and check it against the main model's head.
+async fn load_draft(
+    cfg: &Config,
+    path: &Path,
+    max_ctx: u32,
+    main: &dyn HeadEngine,
+) -> Result<DraftModel> {
+    if !path.is_file() {
+        bail!("draft_model {} is not a file", path.display());
+    }
+    let head = spawn_engine(
+        cfg,
+        LoadMode::Head,
+        path.to_path_buf(),
+        max_ctx,
+        1,
+        64 << 20,
+    )
+    .await
+    .context("starting the draft head engine")?;
+    let n_layer = head
+        .model_info()
+        .context("draft engine reported no model")?
+        .n_layer;
+    let sessions = u32::try_from(cfg.api.max_concurrent.max(1) + 1).unwrap_or(u32::MAX);
+    let blocks = spawn_engine(
+        cfg,
+        LoadMode::Blocks {
+            layer_start: 0,
+            layer_end: n_layer,
+        },
+        path.to_path_buf(),
+        max_ctx,
+        sessions,
+        DRAFT_KV_BUDGET,
+    )
+    .await
+    .context("starting the draft blocks engine")?;
+    let head = ProcessHead::new(head).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let blocks = ProcessBlocks::new(blocks).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let d = DraftModel::new(
+        Arc::new(head),
+        Arc::new(blocks),
+        main,
+        cfg.consumer.draft_tokens,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("draft model {} refused: {e}", path.display()))?;
+    tracing::info!(path = %path.display(), n_layer, k = d.k(), "draft model loaded for speculative decoding");
+    Ok(d)
 }
 
 #[cfg(test)]

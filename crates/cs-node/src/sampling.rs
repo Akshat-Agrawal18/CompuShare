@@ -131,25 +131,71 @@ fn argmax(logits: &[f32]) -> usize {
     best
 }
 
-impl Sampler {
-    /// A sampler for `p`.
-    pub fn new(p: SamplingParams) -> Self {
-        let rng = p.seed.map_or_else(Rng::from_entropy, Rng::new);
-        Self { p, rng }
+/// The distribution a [`Sampler`] draws the next token from, after
+/// penalties and filters: candidates with unnormalised weights, or one
+/// certain token (greedy).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dist {
+    /// Candidate token ids, most likely first.
+    pub ids: Vec<i32>,
+    /// Their weights (not normalised).
+    pub weights: Vec<f64>,
+    /// Sum of `weights`.
+    pub total: f64,
+    /// Greedy: `ids` has one entry and drawing uses no randomness.
+    pub greedy: bool,
+}
+
+impl Dist {
+    fn certain(tok: i32) -> Self {
+        Self {
+            ids: vec![tok],
+            weights: vec![1.0],
+            total: 1.0,
+            greedy: true,
+        }
     }
 
-    /// Choose the next token from `logits` (modified in place) given the
-    /// tokens so far.
-    pub fn sample(&mut self, logits: &mut [f32], history: &[i32]) -> i32 {
+    /// Probability of `tok`.
+    pub fn prob(&self, tok: i32) -> f64 {
+        if self.total <= 0.0 {
+            return 0.0;
+        }
+        self.ids
+            .iter()
+            .position(|&t| t == tok)
+            .map_or(0.0, |k| self.weights[k] / self.total)
+    }
+
+    /// Draw a token (no randomness when greedy).
+    pub fn draw(&self, rng: &mut Rng) -> i32 {
+        if self.greedy {
+            return self.ids[0];
+        }
+        let mut r = rng.next_f64() * self.total;
+        for (k, q) in self.weights.iter().enumerate() {
+            if r < *q {
+                return self.ids[k];
+            }
+            r -= q;
+        }
+        self.ids[self.ids.len() - 1]
+    }
+}
+
+impl SamplingParams {
+    /// The next-token distribution for `logits` (modified in place) given
+    /// the tokens so far.
+    pub fn dist(&self, logits: &mut [f32], history: &[i32]) -> Dist {
         if logits.is_empty() {
-            return 0;
+            return Dist::certain(0);
         }
         for v in logits.iter_mut() {
             if !v.is_finite() {
                 *v = f32::NEG_INFINITY;
             }
         }
-        let p = &self.p;
+        let p = self;
         if p.repetition_penalty != 1.0 && p.repeat_last_n > 0 {
             let start = history.len().saturating_sub(p.repeat_last_n);
             let mut seen = std::collections::HashSet::new();
@@ -166,14 +212,14 @@ impl Sampler {
             }
         }
         if p.temperature <= 0.0 {
-            return argmax(logits) as i32;
+            return Dist::certain(argmax(logits) as i32);
         }
         // Candidates sorted by logit, descending.
         let mut idx: Vec<usize> = (0..logits.len())
             .filter(|&i| logits[i] > f32::NEG_INFINITY)
             .collect();
         if idx.is_empty() {
-            return argmax(logits) as i32;
+            return Dist::certain(argmax(logits) as i32);
         }
         idx.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         if p.top_k > 0 {
@@ -209,14 +255,37 @@ impl Sampler {
             idx.truncate(keep);
         }
         let total: f64 = probs.iter().sum();
-        let mut r = self.rng.next_f64() * total;
-        for (k, q) in probs.iter().enumerate() {
-            if r < *q {
-                return idx[k] as i32;
-            }
-            r -= q;
+        Dist {
+            ids: idx.into_iter().map(|i| i as i32).collect(),
+            weights: probs,
+            total,
+            greedy: false,
         }
-        idx[idx.len() - 1] as i32
+    }
+}
+
+impl Sampler {
+    /// A sampler for `p`.
+    pub fn new(p: SamplingParams) -> Self {
+        let rng = p.seed.map_or_else(Rng::from_entropy, Rng::new);
+        Self { p, rng }
+    }
+
+    /// Settings.
+    pub fn params(&self) -> &SamplingParams {
+        &self.p
+    }
+
+    /// The generator (speculative decoding draws from it too, so a seed
+    /// still fixes the whole output).
+    pub fn rng(&mut self) -> &mut Rng {
+        &mut self.rng
+    }
+
+    /// Choose the next token from `logits` (modified in place) given the
+    /// tokens so far.
+    pub fn sample(&mut self, logits: &mut [f32], history: &[i32]) -> i32 {
+        self.p.dist(logits, history).draw(&mut self.rng)
     }
 }
 

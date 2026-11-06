@@ -42,6 +42,8 @@ class Variant:
     qkv_bias: bool = False  # qwen2
     qtype: QT = QT.F32  # type of the 2-D weight matrices
     seed: int = 1234
+    extra_vocab: int = 0  # extra tokens: a different vocabulary
+    keep_layers: int | None = None  # write only the first blocks (a draft model)
 
 
 VARIANTS = [
@@ -55,6 +57,11 @@ VARIANTS = [
     # Wide enough for K-quants (row length must be a multiple of 256);
     # tests re-quantize it to Q4_K with cs-test-quantize.
     Variant("wide-f32", n_layer=2, n_embd=256, n_head=4, n_head_kv=2, n_ff=512, seed=19),
+    # Speculative decoding: tiny-f32 cut to its first 3 blocks (same weights
+    # otherwise, so it often predicts what tiny-f32 does), and a model whose
+    # vocabulary differs (a draft that must be refused).
+    Variant("tiny-draft-f32", keep_layers=3),
+    Variant("tiny-othervocab-f32", n_layer=2, extra_vocab=7, seed=29),
 ]
 
 
@@ -70,7 +77,7 @@ SUBWORDS = ["th", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "e
             "ll", "lo", "ell", "llo", "wor", "orl", "rld"]
 
 
-def build_vocab() -> tuple[list[str], list[float], list[int]]:
+def build_vocab(extra: int = 0) -> tuple[list[str], list[float], list[int]]:
     tokens: list[str] = ["<unk>", "<s>", "</s>"]
     scores: list[float] = [0.0, 0.0, 0.0]
     types: list[int] = [
@@ -85,6 +92,7 @@ def build_vocab() -> tuple[list[str], list[float], list[int]]:
     pieces += ["▁" + chr(c) for c in range(ord("a"), ord("z") + 1)]
     pieces += SUBWORDS
     pieces += ["▁" + w for w in WORDS]
+    pieces += [f"▁extra{i}" for i in range(extra)]
     seen = set(tokens)
     for i, p in enumerate(pieces):
         if p in seen:
@@ -155,13 +163,14 @@ def make_weights(v: Variant, n_vocab: int) -> dict[str, np.ndarray]:
 
 
 def write_variant(v: Variant, path: pathlib.Path) -> None:
-    tokens, scores, types = build_vocab()
+    tokens, scores, types = build_vocab(v.extra_vocab)
     n_vocab = len(tokens)
     hd = v.n_embd // v.n_head
     a = v.arch
     wr = gguf.GGUFWriter(str(path), a)
     wr.add_string("general.name", v.name)
-    wr.add_uint32(f"{a}.block_count", v.n_layer)
+    n_blocks = v.n_layer if v.keep_layers is None else v.keep_layers
+    wr.add_uint32(f"{a}.block_count", n_blocks)
     wr.add_uint32(f"{a}.context_length", v.n_ctx_train)
     wr.add_uint32(f"{a}.embedding_length", v.n_embd)
     wr.add_uint32(f"{a}.feed_forward_length", v.n_ff)
@@ -188,6 +197,8 @@ def write_variant(v: Variant, path: pathlib.Path) -> None:
     wr.add_bool("tokenizer.ggml.add_eos_token", False)
 
     for name, arr in make_weights(v, n_vocab).items():
+        if name.startswith("blk.") and int(name.split(".")[1]) >= n_blocks:
+            continue
         if arr.ndim == 2 and v.qtype != QT.F32:
             if v.qtype == QT.F16:
                 wr.add_tensor(name, arr.astype(np.float16))

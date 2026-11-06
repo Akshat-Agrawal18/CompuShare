@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use crate::engine::{EngineFailure, HeadEngine};
 use crate::route::{self, RouteConfig, RouteRequest};
 use crate::sampling::{Rng, Sampler, SamplingParams};
+use crate::speculative::{self, DraftModel, DraftSession};
 use crate::stats::LocalStats;
 use crate::text::{StopMatcher, Utf8Stream};
 
@@ -163,6 +164,10 @@ pub struct GenSummary {
     pub audit_mismatches: u32,
     /// Final route: peer and layers.
     pub route: Vec<(String, u32, u32)>,
+    /// Draft tokens proposed (speculative decoding; 0 without a draft).
+    pub draft_proposed: u32,
+    /// Draft tokens the main model accepted.
+    pub draft_accepted: u32,
 }
 
 /// Streamed output.
@@ -203,6 +208,7 @@ pub struct Pipeline {
     net: Arc<dyn Transport>,
     stats: Arc<LocalStats>,
     cfg: PipelineConfig,
+    draft: Option<Arc<DraftModel>>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -255,6 +261,10 @@ struct Run<'a> {
     mismatches: u32,
     /// Sessions to close at the end: (peer, session).
     opened: Vec<(PeerId, SessionId)>,
+    /// This generation's draft session (speculative decoding).
+    draft_session: Option<DraftSession>,
+    draft_proposed: u32,
+    draft_accepted: u32,
 }
 
 fn rel_diff(a: &Tensor, b: &Tensor) -> f32 {
@@ -285,7 +295,20 @@ impl Pipeline {
             net,
             stats,
             cfg,
+            draft: None,
         }
+    }
+
+    /// Use a local draft model for speculative decoding (checked against
+    /// this pipeline's head with [`DraftModel::new`]).
+    pub fn with_draft(mut self, draft: Arc<DraftModel>) -> Self {
+        self.draft = Some(draft);
+        self
+    }
+
+    /// The draft model, if any.
+    pub fn draft(&self) -> Option<&Arc<DraftModel>> {
+        self.draft.as_ref()
     }
 
     /// The head engine.
@@ -385,9 +408,28 @@ impl Pipeline {
             audits: 0,
             mismatches: 0,
             opened: Vec::new(),
+            draft_session: None,
+            draft_proposed: 0,
+            draft_accepted: 0,
         };
         let res = run.generate(prompt, params, max_new, &tx).await;
         run.close_all().await;
+        if let (Some(d), Some(sess)) = (&self.draft, run.draft_session.take()) {
+            d.close(sess).await;
+        }
+        if let (Some(d), Ok(sum)) = (&self.draft, &res)
+            && sum.draft_proposed > 0
+        {
+            let total = d.stats();
+            tracing::info!(
+                proposed = sum.draft_proposed,
+                accepted = sum.draft_accepted,
+                rate = f64::from(sum.draft_accepted) / f64::from(sum.draft_proposed),
+                overall_rate = total.acceptance_rate(),
+                k = total.k,
+                "speculative decoding"
+            );
+        }
         if let Err(e) = self.stats.save() {
             tracing::warn!(error = %e, "cannot save peer stats");
         }
@@ -435,33 +477,58 @@ impl Run<'_> {
         let mut utf8 = Utf8Stream::new();
         let mut stops = StopMatcher::new(params.stop.clone());
         let mut completion = 0u32;
-        let finish;
-        loop {
-            let mut logits = head.logits_last(&hidden).await?;
-            let tok = sampler.sample(&mut logits, &tokens);
-            if tok == info.eos {
-                finish = FinishReason::Stop;
-                break;
+        let mut draft_rng = Rng::new(0);
+        if let Some(d) = &self.p.draft
+            && max_new > 1
+        {
+            match d.open(self.n_ctx).await {
+                Ok(sess) => {
+                    self.draft_session = Some(sess);
+                    // Derived from the sampler, so a seed fixes the output.
+                    draft_rng = Rng::new(sampler.rng().next_u64() ^ 0x5bd1_e995_7f4a_7c15);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot open a draft session; not speculating")
+                }
             }
-            tokens.push(tok);
-            completion += 1;
-            let piece = head.detokenize(&[tok]).await?;
-            let (out, stopped) = stops.push(&utf8.push(&piece));
-            if !out.is_empty() && tx.send(GenEvent::Text(out)).await.is_err() {
-                finish = FinishReason::Cancelled;
-                break;
-            }
-            if stopped {
-                finish = FinishReason::Stop;
-                break;
-            }
-            if completion >= max_new {
-                finish = FinishReason::Length;
-                break;
-            }
-            hidden = self.step(pos as u32, &[tok], &tokens).await?;
-            pos += 1;
         }
+        let mut logits = head.logits_last(&hidden).await?;
+        // Tokens chosen but not yet emitted.
+        let mut next = vec![sampler.sample(&mut logits, &tokens)];
+        let finish = 'decode: loop {
+            for tok in next.drain(..) {
+                if tok == info.eos {
+                    break 'decode FinishReason::Stop;
+                }
+                tokens.push(tok);
+                completion += 1;
+                let piece = head.detokenize(&[tok]).await?;
+                let (out, stopped) = stops.push(&utf8.push(&piece));
+                if !out.is_empty() && tx.send(GenEvent::Text(out)).await.is_err() {
+                    break 'decode FinishReason::Cancelled;
+                }
+                if stopped {
+                    break 'decode FinishReason::Stop;
+                }
+                if completion >= max_new {
+                    break 'decode FinishReason::Length;
+                }
+            }
+            // The last token is chosen; the swarm has seen everything before it.
+            let pos = tokens.len() - 1;
+            let last = tokens[pos];
+            let room = (max_new - completion) as usize;
+            if let Some(out) = self
+                .speculate(&tokens, room, params, &mut sampler, &mut draft_rng)
+                .await?
+            {
+                next = out;
+                continue;
+            }
+            hidden = self.step(pos as u32, &[last], &tokens).await?;
+            let mut logits = head.logits_last(&hidden).await?;
+            next.push(sampler.sample(&mut logits, &tokens));
+        };
         if finish != FinishReason::Cancelled {
             let (rest, _) = stops.push(&utf8.finish());
             let rest = if finish == FinishReason::Stop && rest.is_empty() {
@@ -492,7 +559,74 @@ impl Run<'_> {
                     )
                 })
                 .collect(),
+            draft_proposed: self.draft_proposed,
+            draft_accepted: self.draft_accepted,
         })
+    }
+
+    /// One speculative step after `tokens` (whose last token the swarm has
+    /// not seen): draft up to `room - 1` tokens, check them all in one pass
+    /// and return the tokens to emit. `None` when there is no draft (no
+    /// model, no room, or the draft engine failed, which turns speculation
+    /// off for the rest of this generation).
+    async fn speculate(
+        &mut self,
+        tokens: &[i32],
+        room: usize,
+        params: &GenerateParams,
+        sampler: &mut Sampler,
+        draft_rng: &mut Rng,
+    ) -> Result<Option<Vec<i32>>, PipelineError> {
+        let (Some(d), Some(sess)) = (self.p.draft.clone(), self.draft_session.as_mut()) else {
+            return Ok(None);
+        };
+        let k = (d.k() as usize).min(room.saturating_sub(1));
+        if k == 0 {
+            return Ok(None);
+        }
+        let info = self.p.head.info();
+        let drafts = match d
+            .propose(sess, tokens, k, &params.sampling, info.eos, draft_rng)
+            .await
+        {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(error = %e, "draft model failed; continuing without speculation");
+                if let Some(s) = self.draft_session.take() {
+                    d.close(s).await;
+                }
+                return Ok(None);
+            }
+        };
+        let pos = tokens.len() - 1;
+        let mut ids = Vec::with_capacity(drafts.len() + 1);
+        ids.push(tokens[pos]);
+        ids.extend(drafts.iter().map(|(t, _)| *t));
+        let hidden = self.step(pos as u32, &ids, tokens).await?;
+        let mut flat = self.p.head.logits_all(&hidden).await?;
+        let nv = info.n_vocab as usize;
+        if nv == 0 || flat.len() != ids.len() * nv {
+            return Err(PipelineError::Engine(EngineFailure::BadState(format!(
+                "head returned {} logits for {} rows",
+                flat.len(),
+                ids.len()
+            ))));
+        }
+        let mut history = tokens.to_vec();
+        let mut targets = Vec::with_capacity(ids.len());
+        for (i, row) in flat.chunks_mut(nv).enumerate() {
+            if i > 0 {
+                history.push(ids[i]);
+            }
+            targets.push(params.sampling.dist(row, &history));
+        }
+        let (out, accepted) = speculative::verify(&drafts, &targets, sampler.rng());
+        d.record(drafts.len(), accepted);
+        self.draft_proposed += drafts.len() as u32;
+        self.draft_accepted += accepted as u32;
+        tracing::debug!(proposed = drafts.len(), accepted, "speculative step");
+        Ok(Some(out))
     }
 
     fn route_request(&self) -> RouteRequest<'_> {
@@ -712,8 +846,13 @@ impl Run<'_> {
                     self.p.stats.success(&peer, ms);
                     let hop = &mut self.hops[i];
                     hop.step += 1;
-                    hop.history.retain(|(p, _)| *p < pos);
+                    // Rows at or after `pos` were rejected (regeneration or
+                    // speculative drafts): history keeps only accepted rows.
+                    truncate_history(&mut hop.history, pos);
                     hop.history.push((pos, x.clone()));
+                    if let Some(a) = self.auditors[i].as_mut() {
+                        a.len = a.len.min(pos);
+                    }
                     if self.p.cfg.audit_rate > 0.0 && self.rng.next_f64() < self.p.cfg.audit_rate {
                         match self.audit(i, pos, &out).await {
                             None => {}
@@ -971,6 +1110,25 @@ impl Run<'_> {
         }
         self.close_session(rep.peer_id, session).await;
         out
+    }
+}
+
+/// Drop every history row at or after `pos`.
+fn truncate_history(h: &mut Vec<(u32, Tensor)>, pos: u32) {
+    h.retain(|(p, _)| *p < pos);
+    if let Some((p, t)) = h.last_mut()
+        && *p + t.n_tokens() > pos
+    {
+        let keep = pos - *p;
+        let row = t.data().len() / t.n_tokens() as usize;
+        if let Ok(cut) = Tensor::new(
+            t.dtype(),
+            keep,
+            t.n_embd(),
+            t.data()[..row * keep as usize].to_vec(),
+        ) {
+            *t = cut;
+        }
     }
 }
 

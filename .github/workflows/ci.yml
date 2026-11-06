@@ -100,7 +100,7 @@ jobs:
       - name: Build engine
         run: cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release && cmake --build engine/build --target cs-engine -j 4
       - name: Generate tiny models
-        run: python3 tools/gen_tiny_model.py --out-dir build/models --only tiny-f32 tiny-q8_0
+        run: python3 tools/gen_tiny_model.py --out-dir build/models --only tiny-f32 tiny-q8_0 tiny-draft-f32 tiny-othervocab-f32
       - name: Real-engine e2e (F32, with NumPy reference)
         env:
           CS_ENGINE_BIN: ${{ github.workspace }}/engine/build/cs-engine

@@ -198,6 +198,47 @@ Things worth watching:
 Keep the system clock in sync (NTP). Certificates allow 5 minutes of skew
 and provider records 2 minutes.
 
+## Batching and speculative decoding
+
+A provider batches steps from concurrent sessions into one engine call. The
+defaults suit most machines:
+
+```toml
+[provider]
+batch_window_ms = 2    # longest wait for more steps; 0 turns waiting off
+batch_max_rows = 512   # most rows per batch
+```
+
+The wait applies only when other sessions were active in the last second, so
+a provider with one user never waits. Batching raises total throughput when
+several sessions are decoding at once, because one read of the weights
+serves all of them. It does not make a single stream faster. The provider's
+metrics count `forward_batches` (engine calls) and `batched_steps` (steps
+they carried). The ratio is the average batch size.
+
+A consumer can draft tokens with a small local model and have the swarm
+check several at once:
+
+```toml
+[consumer]
+draft_model = "/path/to/small-model.gguf"   # same tokenizer and vocabulary
+draft_tokens = 4                            # start value; adapts from 1 to 8
+```
+
+The draft must use the same vocabulary, BOS and EOS tokens and tokenizer as
+the main model, for example a 1B model from the same family. If it does not,
+the consumer refuses to start with `draft model ... refused`. The draft runs
+entirely on the consumer and reserves up to 1 GiB for its KV cache.
+
+What to expect: each pass through the chain yields one token plus every
+accepted draft token. On links with high round-trip times and a draft that
+agrees often, expect about 1.5 to 3 times more tokens per second. On a fast
+local network, or with a draft that is often wrong, expect no gain or a
+small loss. The node logs a `speculative decoding` line after each request
+with the acceptance rate, and `compushare chat --verbose` prints
+`[speculative: A of P draft tokens accepted (X%)]`. If the rate stays under
+about 30%, remove `draft_model`.
+
 ## Upgrading
 
 1. Read the release notes in `CHANGELOG.md` for protocol or file format

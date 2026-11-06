@@ -10,6 +10,12 @@
 //! The model must have an even number of layers (it is split in half
 //! between two providers). `tools/gen_tiny_model.py` makes suitable ones.
 //!
+//! The speculative decoding tests also need a draft model with the same
+//! vocabulary (`CS_TEST_DRAFT_MODEL`, default `tiny-draft-f32.gguf` next to
+//! the model) and one with another vocabulary (`CS_TEST_OTHER_VOCAB_MODEL`,
+//! default `tiny-othervocab-f32.gguf`); they are skipped with a note when
+//! those files do not exist.
+//!
 //! Every test checks that greedy tokens generated through the network are
 //! identical to a local run of the same engine with the whole model in one
 //! process (head plus all blocks). When `python3` with `gguf` and `numpy` is
@@ -471,5 +477,117 @@ async fn real_engine_failover_mid_generation() {
     );
     if let Some(k) = numpy_check(&s.env, &want_prompt, &got) {
         eprintln!("matched tools/reference.py on {k} of {} tokens", got.len());
+    }
+}
+
+/// A model file named by `var`, else `default` next to the test model.
+fn side_model(env: &Env, var: &str, default: &str) -> Option<PathBuf> {
+    let p = std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env.model.with_file_name(default));
+    if p.is_file() {
+        Some(p)
+    } else {
+        eprintln!("skipping: no {} (set {var})", p.display());
+        None
+    }
+}
+
+/// Point a node's consumer at a draft model.
+fn set_draft(n: &Node, draft: &Path) {
+    let p = n.home.path().join("config/config.toml");
+    let cfg = std::fs::read_to_string(&p).unwrap();
+    let mut out: Vec<String> = cfg
+        .lines()
+        .filter(|l| !l.starts_with("draft_model ="))
+        .map(str::to_owned)
+        .collect();
+    let i = out
+        .iter()
+        .position(|l| l.starts_with("draft_tokens ="))
+        .unwrap_or_else(|| panic!("unexpected config layout:\n{cfg}"));
+    out[i] = format!(
+        "draft_model = {:?}\ndraft_tokens = 4",
+        draft.to_string_lossy()
+    );
+    std::fs::write(&p, out.join("\n") + "\n").unwrap();
+}
+
+/// `(accepted, proposed)` from the `chat --verbose` speculative line.
+fn acceptance(stderr: &str) -> (u32, u32) {
+    let l = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("[speculative: "))
+        .unwrap_or_else(|| panic!("no speculative line in:\n{stderr}"));
+    let w: Vec<&str> = l.split_whitespace().collect();
+    (w[0].parse().unwrap(), w[2].parse().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CS_ENGINE_BIN and CS_TEST_MODEL"]
+async fn real_engine_speculative_matches_local_run() {
+    let env = env();
+    let Some(small) = side_model(&env, "CS_TEST_DRAFT_MODEL", "tiny-draft-f32.gguf") else {
+        return;
+    };
+    let other = side_model(
+        &env,
+        "CS_TEST_OTHER_VOCAB_MODEL",
+        "tiny-othervocab-f32.gguf",
+    );
+    let main = env.model.clone();
+    let s = RealSwarm::new(env, 1);
+    let (a, boot) = s.start_admin().await;
+    let b = s.start_member(0, &boot).await;
+    let n = 48;
+    let (_, want) = local_reference(&s.env, PROMPT, n).await;
+
+    // A smaller draft (many rejections, so many rollbacks), then the main
+    // model itself as its own draft (everything accepted, k + 1 rows per
+    // step): greedy tokens must equal the plain local run both times.
+    for draft in [&small, &main] {
+        set_draft(&s.consumer, draft);
+        let (ok, out, err) = s
+            .consumer
+            .run(
+                &s.chat_args(&boot, &n.to_string()),
+                Duration::from_secs(240),
+            )
+            .await;
+        assert!(
+            ok,
+            "chat with draft {} failed:\n{out}\n{err}\nadmin:\n{}\nprovider:\n{}",
+            draft.display(),
+            a.log(),
+            b.log()
+        );
+        assert_eq!(
+            tokens(&err),
+            want,
+            "speculative output with draft {} differs from the local run",
+            draft.display()
+        );
+        let (acc, prop) = acceptance(&err);
+        eprintln!("draft {}: {acc} of {prop} accepted", draft.display());
+        assert!(prop > 0 && acc <= prop);
+        if draft == &main {
+            // Single-row and multi-row kernels round differently, so a near
+            // tie could flip; anything but near-total agreement is a bug.
+            assert!(acc * 10 >= prop * 9, "the model disagrees with itself");
+        }
+    }
+
+    // A draft with another vocabulary is refused before generating.
+    if let Some(other) = other {
+        set_draft(&s.consumer, &other);
+        let (ok, _, err) = s
+            .consumer
+            .run(&s.chat_args(&boot, "4"), Duration::from_secs(120))
+            .await;
+        assert!(!ok, "a draft with another vocabulary was accepted");
+        assert!(
+            err.contains("refused") && err.contains("vocabulary"),
+            "{err}"
+        );
     }
 }

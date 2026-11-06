@@ -550,6 +550,14 @@ async fn chat(
                         sum.audits,
                         sum.audit_mismatches
                     );
+                    if sum.draft_proposed > 0 {
+                        eprintln!(
+                            "[speculative: {} of {} draft tokens accepted ({:.0}%)]",
+                            sum.draft_accepted,
+                            sum.draft_proposed,
+                            100.0 * f64::from(sum.draft_accepted) / f64::from(sum.draft_proposed)
+                        );
+                    }
                 }
                 if !raw {
                     history.push(ChatMessage {

@@ -3,19 +3,21 @@
 //!
 //! Model: `n_layer` 8, `n_embd` 16, `n_vocab` 260 (token `b + 3` is byte
 //! `b`; 1 = BOS, 2 = EOS). EMBED row for token `t` is `t + 0.01 * j`.
-//! FORWARD adds the number of loaded blocks to every element. LOGITS gives
+//! FORWARD adds the number of loaded blocks to every element; FORWARD_BATCH
+//! does the same per entry and answers TENSOR_BATCH. LOGITS gives
 //! `-(|mean(row) - v|)` for column `v`, so argmax is `round(mean(row))`.
 //!
 //! Fault injection: `--mock-fault NAME` where NAME is one of `hang-forward`,
 //! `crash-forward`, `bad-magic`, `wrong-id`, `wrong-shape`, `nan`,
-//! `oversize`, `wrong-type`, `internal-forward`, `slow-hello`.
+//! `oversize`, `wrong-type`, `internal-forward`, `slow-hello`. Forward
+//! faults also apply to FORWARD_BATCH.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use cs_engine_host::codec::{
-    self, DEFAULT_MAX_FRAME, EngineErrorCode, HEADER_LEN, Header, HelloInfo, LoadMode, Logits,
-    ModelInfo, MsgType, Request, Response, Stats, encode_header,
+    self, BatchResult, DEFAULT_MAX_FRAME, EngineErrorCode, HEADER_LEN, Header, HelloInfo, LoadMode,
+    Logits, ModelInfo, MsgType, Request, Response, Stats, encode_header,
 };
 use cs_proto::{DType, Tensor};
 
@@ -81,6 +83,53 @@ fn add_scalar(t: &Tensor, k: f32) -> Tensor {
             Tensor::new(DType::F16, t.n_tokens(), t.n_embd(), data).unwrap_or_else(|_| t.clone())
         }
     }
+}
+
+/// Faults that hit every forward request (FORWARD and FORWARD_BATCH).
+fn forward_fault(f: Fault) -> Option<Response> {
+    match f {
+        Fault::HangForward => loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        },
+        Fault::CrashForward => std::process::exit(3),
+        Fault::InternalForward => Some(err(EngineErrorCode::Internal, "simulated")),
+        _ => None,
+    }
+}
+
+/// One FORWARD step with the engine's validation; a rejected step leaves
+/// the session unchanged.
+fn forward_one(
+    st: &mut State,
+    id: [u8; 16],
+    pos: u32,
+    tensor: &Tensor,
+) -> Result<Tensor, Response> {
+    let nb = match st.loaded {
+        Some((
+            LoadMode::Blocks {
+                layer_start,
+                layer_end,
+            },
+            ..,
+        )) => layer_end - layer_start,
+        _ => return Err(err(EngineErrorCode::BadState, "not loaded in blocks mode")),
+    };
+    if tensor.n_embd() != N_EMBD {
+        return Err(err(EngineErrorCode::BadArg, "n_embd"));
+    }
+    let Some((n_ctx, len)) = st.sessions.get_mut(&id) else {
+        return Err(err(EngineErrorCode::BadState, "unknown session"));
+    };
+    if pos > *len {
+        return Err(err(EngineErrorCode::BadArg, "pos beyond session length"));
+    }
+    let end = pos + tensor.n_tokens();
+    if end > *n_ctx {
+        return Err(err(EngineErrorCode::Budget, "context full"));
+    }
+    *len = end;
+    Ok(add_scalar(tensor, nb as f32))
 }
 
 fn handle(st: &mut State, req: Request) -> Response {
@@ -197,41 +246,60 @@ fn handle(st: &mut State, req: Request) -> Response {
             Response::Ok
         }
         Request::Forward { id, pos, tensor } => {
-            let Some(nb) = blocks(st) else {
+            if blocks(st).is_none() {
                 return err(EngineErrorCode::BadState, "not loaded in blocks mode");
-            };
-            match st.fault {
-                Fault::HangForward => loop {
-                    std::thread::sleep(std::time::Duration::from_secs(3600));
-                },
-                Fault::CrashForward => std::process::exit(3),
-                Fault::InternalForward => return err(EngineErrorCode::Internal, "simulated"),
-                _ => {}
             }
-            if tensor.n_embd() != N_EMBD {
-                return err(EngineErrorCode::BadArg, "n_embd");
+            if let Some(r) = forward_fault(st.fault) {
+                return r;
             }
-            let Some((n_ctx, len)) = st.sessions.get_mut(&id) else {
-                return err(EngineErrorCode::BadState, "unknown session");
-            };
-            if pos > *len {
-                return err(EngineErrorCode::BadArg, "pos beyond session length");
-            }
-            let end = pos + tensor.n_tokens();
-            if end > *n_ctx {
-                return err(EngineErrorCode::Budget, "context full");
-            }
-            *len = end;
-            match st.fault {
-                Fault::WrongShape => {
-                    let n = tensor.n_tokens() + 1;
+            match forward_one(st, id, pos, &tensor) {
+                Ok(out) if st.fault == Fault::WrongShape => {
+                    let n = out.n_tokens() + 1;
                     Response::Tensor(
                         Tensor::from_f32(n, N_EMBD, &vec![0.0; (n * N_EMBD) as usize])
-                            .unwrap_or(tensor),
+                            .unwrap_or(out),
                     )
                 }
-                _ => Response::Tensor(add_scalar(&tensor, nb as f32)),
+                Ok(out) => Response::Tensor(out),
+                Err(e) => e,
             }
+        }
+        Request::ForwardBatch(entries) => {
+            if blocks(st).is_none() {
+                return err(EngineErrorCode::BadState, "not loaded in blocks mode");
+            }
+            if let Some(r) = forward_fault(st.fault) {
+                return r;
+            }
+            eprintln!(
+                "cs-engine: debug: forward batch of {} entries",
+                entries.len()
+            );
+            let mut seen = std::collections::HashSet::new();
+            let results = entries
+                .into_iter()
+                .map(|e| {
+                    let r = if seen.insert(e.id) {
+                        forward_one(st, e.id, e.pos, &e.tensor)
+                    } else {
+                        Err(err(
+                            EngineErrorCode::BadArg,
+                            "session appears more than once",
+                        ))
+                    };
+                    match r {
+                        Ok(t) => BatchResult::Ok(t),
+                        Err(Response::Error { code, message }) => {
+                            BatchResult::Err { code, message }
+                        }
+                        Err(_) => BatchResult::Err {
+                            code: EngineErrorCode::Internal,
+                            message: "mock".into(),
+                        },
+                    }
+                })
+                .collect();
+            Response::TensorBatch(results)
         }
         Request::Logits { only_last, tensor } => {
             if !head(st) {
@@ -359,7 +427,7 @@ fn main() {
         st.served += 1;
         let resp = match Request::decode(h.msg_type, &payload, st.max_frame) {
             Ok(req) => {
-                let is_fwd = matches!(req, Request::Forward { .. });
+                let is_fwd = matches!(req, Request::Forward { .. } | Request::ForwardBatch(_));
                 let shutdown = matches!(req, Request::Shutdown);
                 let r = handle(&mut st, req);
                 if shutdown {

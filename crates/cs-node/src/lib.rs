@@ -10,6 +10,8 @@
 //! - [`sampling`]: temperature, top-k, top-p, min-p, repetition penalty.
 //! - [`pipeline`]: the consumer: tokenize, embed, run the chain, sample,
 //!   stream, with failover and audits.
+//! - [`speculative`]: local draft model and verification for speculative
+//!   decoding.
 //! - [`chat`]: prompt templates for chat models.
 //! - [`chunks`]: model data over the network (serving and fetching).
 
@@ -23,6 +25,7 @@ pub mod placement;
 pub mod provider;
 pub mod route;
 pub mod sampling;
+pub mod speculative;
 pub mod stats;
 pub mod text;
 

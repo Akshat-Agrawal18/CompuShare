@@ -52,6 +52,15 @@ impl HeadEngine for FakeHead {
         let mean = row.iter().sum::<f32>() / N_EMBD as f32;
         Ok((0..1000).map(|i| -(mean - i as f32).abs()).collect())
     }
+    async fn logits_all(&self, h: &Tensor) -> Result<Vec<f32>, EngineFailure> {
+        let v = h.to_f32();
+        Ok(v.chunks(N_EMBD as usize)
+            .flat_map(|row| {
+                let mean = row.iter().sum::<f32>() / N_EMBD as f32;
+                (0..1000).map(move |i| -(mean - i as f32).abs())
+            })
+            .collect())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,6 +70,10 @@ enum Behave {
     DieAfter(u32),
     /// Adds a wrong offset.
     Cheat,
+    /// Honest, plus 1 when the sum of the first elements of all earlier rows
+    /// in the session's cache is odd: the output depends on the whole
+    /// cache, so stale (not rolled back) rows change the tokens.
+    Context,
 }
 
 struct Prov {
@@ -68,6 +81,8 @@ struct Prov {
     behave: Behave,
     calls: AtomicU32,
     sessions: Mutex<HashMap<SessionId, (u64, u32)>>, // next step, len
+    /// First element of every cached row, per session.
+    kv: Mutex<HashMap<SessionId, Vec<f32>>>,
 }
 
 struct FakeNet {
@@ -88,6 +103,7 @@ impl FakeNet {
                     behave: *behave,
                     calls: AtomicU32::new(0),
                     sessions: Mutex::new(HashMap::new()),
+                    kv: Mutex::new(HashMap::new()),
                 },
             );
         }
@@ -169,7 +185,20 @@ impl Transport for FakeNet {
         *step += 1;
         *len = req.pos + req.tensor.n_tokens();
         let add = p.layers.len() as f32 + if p.behave == Behave::Cheat { 3.0 } else { 0.0 };
-        let v: Vec<f32> = req.tensor.to_f32().iter().map(|x| x + add).collect();
+        let input = req.tensor.to_f32();
+        let mut kvs = p.kv.lock().unwrap();
+        let kv = kvs.entry(req.session_id).or_default();
+        kv.truncate(req.pos as usize);
+        let mut v = Vec::with_capacity(input.len());
+        for row in input.chunks(N_EMBD as usize) {
+            let c = if p.behave == Behave::Context {
+                (kv.iter().sum::<f32>() as i64 % 2) as f32
+            } else {
+                0.0
+            };
+            v.extend(row.iter().map(|x| x + add + c));
+            kv.push(row[0]);
+        }
         Ok(ForwardResponse::Ok {
             step: req.step,
             tensor: Tensor::from_f32(req.tensor.n_tokens(), N_EMBD, &v).unwrap(),
@@ -351,6 +380,271 @@ async fn unresolved_audit_distrusts_nobody() {
     }
     // Strikes are not saved and do not block routing yet.
     assert!(!stats.is_distrusted(&ids[0]));
+}
+
+/// The draft: the fake head (or one with a different vocabulary or
+/// tokenizer) and blocks that add `N_LAYER`, except one more on rows whose
+/// position is a multiple of `wrong_every` (then the draft is wrong).
+struct DraftHead {
+    n_vocab: u32,
+    shift: i32,
+}
+
+#[async_trait]
+impl HeadEngine for DraftHead {
+    fn info(&self) -> HeadInfo {
+        HeadInfo {
+            n_vocab: self.n_vocab,
+            ..FakeHead.info()
+        }
+    }
+    async fn tokenize(&self, text: &str, a: bool, b: bool) -> Result<Vec<i32>, EngineFailure> {
+        let mut v = FakeHead.tokenize(text, a, b).await?;
+        if let Some(x) = v.last_mut() {
+            *x += self.shift;
+        }
+        Ok(v)
+    }
+    async fn detokenize(&self, ids: &[i32]) -> Result<Vec<u8>, EngineFailure> {
+        FakeHead.detokenize(ids).await
+    }
+    async fn embed(&self, ids: &[i32]) -> Result<Tensor, EngineFailure> {
+        FakeHead.embed(ids).await
+    }
+    async fn logits_last(&self, h: &Tensor) -> Result<Vec<f32>, EngineFailure> {
+        FakeHead.logits_last(h).await
+    }
+    async fn logits_all(&self, h: &Tensor) -> Result<Vec<f32>, EngineFailure> {
+        FakeHead.logits_all(h).await
+    }
+}
+
+#[derive(Default)]
+struct DraftBlocks {
+    wrong_every: u32,
+    sessions: Mutex<HashMap<[u8; 16], u32>>,
+    forwards: AtomicU32,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::engine::BlockEngine for DraftBlocks {
+    fn shape(&self) -> crate::engine::BlockShape {
+        crate::engine::BlockShape {
+            n_layer: N_LAYER,
+            n_embd: N_EMBD,
+        }
+    }
+    fn generation(&self) -> u64 {
+        0
+    }
+    async fn open_session(&self, id: [u8; 16], _n_ctx: u32) -> Result<(), EngineFailure> {
+        self.sessions.lock().unwrap().insert(id, 0);
+        Ok(())
+    }
+    async fn forward(&self, id: [u8; 16], pos: u32, x: &Tensor) -> Result<Tensor, EngineFailure> {
+        self.forwards.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(EngineFailure::Crashed("draft died".into()));
+        }
+        let mut s = self.sessions.lock().unwrap();
+        let len = s.get_mut(&id).expect("draft session");
+        assert!(pos <= *len, "draft pos {pos} beyond {len}");
+        *len = pos + x.n_tokens();
+        let v: Vec<f32> = x
+            .to_f32()
+            .chunks(N_EMBD as usize)
+            .enumerate()
+            .flat_map(|(r, row)| {
+                let p = pos + r as u32;
+                let extra = if self.wrong_every > 0 && p.is_multiple_of(self.wrong_every) {
+                    1.0
+                } else {
+                    0.0
+                };
+                row.iter()
+                    .map(move |v| v + N_LAYER as f32 + extra)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        Ok(Tensor::from_f32(x.n_tokens(), N_EMBD, &v).unwrap())
+    }
+    async fn close_session(&self, id: [u8; 16]) -> Result<(), EngineFailure> {
+        self.sessions.lock().unwrap().remove(&id);
+        Ok(())
+    }
+    async fn shutdown(&self) {}
+}
+
+async fn draft(wrong_every: u32, k: u32) -> (Arc<DraftModel>, Arc<DraftBlocks>) {
+    let b = Arc::new(DraftBlocks {
+        wrong_every,
+        ..Default::default()
+    });
+    let head = Arc::new(DraftHead {
+        n_vocab: 1000,
+        shift: 0,
+    });
+    let d = DraftModel::new(head, b.clone(), &FakeHead, k)
+        .await
+        .unwrap();
+    (Arc::new(d), b)
+}
+
+fn spec_pipeline(net: Arc<FakeNet>, d: Arc<DraftModel>) -> Pipeline {
+    let (p, _) = pipeline(net, 0.0);
+    p.with_draft(d)
+}
+
+#[tokio::test]
+async fn speculative_greedy_matches_plain_decoding() {
+    for (spec, wrong_every, k) in [
+        (vec![(0, 8, Behave::Context)], 3, 4),
+        (vec![(0, 8, Behave::Context)], 0, 2),
+        (vec![(0, 3, Behave::Honest), (3, 8, Behave::Context)], 5, 8),
+        (vec![(0, 4, Behave::Context), (4, 8, Behave::Honest)], 2, 1),
+    ] {
+        // An odd sum, so the Context provider's term changes along the way.
+        let prompt = vec![5, 7, 11];
+        let (net, _) = FakeNet::new(&spec);
+        let (plain, _) = pipeline(net, 0.0);
+        let (want, ws) = run_gen(&plain, prompt.clone(), &params(40)).await;
+        let (net, _) = FakeNet::new(&spec);
+        let (d, blocks) = draft(wrong_every, k).await;
+        let p = spec_pipeline(net.clone(), d.clone());
+        let (got, s) = run_gen(&p, prompt.clone(), &params(40)).await;
+        assert_eq!(got, want, "spec {wrong_every}/{k}");
+        assert_eq!(s.completion_ids, ws.completion_ids);
+        assert_eq!(s.completion_tokens, 40);
+        assert!(s.draft_proposed > 0);
+        // The draft was wrong some of the time: rejected rows were rolled
+        // back in the swarm (the Context provider would have noticed stale
+        // rows) and in the draft engine (it asserts pos <= len).
+        assert!(s.draft_accepted < s.draft_proposed, "{s:?}");
+        if wrong_every == 0 {
+            // Context changes the main model's tokens; the draft still
+            // got a fair share right.
+            assert!(s.draft_accepted > 0);
+        }
+        // Fewer swarm round trips than tokens.
+        let calls: u32 = net
+            .provs
+            .values()
+            .map(|p| p.calls.load(Ordering::SeqCst))
+            .sum();
+        assert!(calls < 40 * spec.len() as u32, "{calls} calls");
+        // Every draft session was closed.
+        assert!(blocks.sessions.lock().unwrap().is_empty());
+        let st = d.stats();
+        assert_eq!(st.proposed, u64::from(s.draft_proposed));
+        assert!((1..=crate::speculative::MAX_DRAFT_TOKENS).contains(&st.k));
+    }
+}
+
+#[tokio::test]
+async fn speculative_with_failover_and_stops() {
+    // A provider dies mid-generation: the replacement replays the trimmed
+    // history and the output is unchanged.
+    let spec = [
+        (0, 4, Behave::Context),
+        (4, 8, Behave::DieAfter(4)),
+        (4, 8, Behave::Honest),
+    ];
+    let (net, _) = FakeNet::new(&spec);
+    let (plain, _) = pipeline(net, 0.0);
+    let (want, _) = run_gen(&plain, vec![10, 11], &params(30)).await;
+    let (net, _) = FakeNet::new(&spec);
+    let (d, _) = draft(3, 4).await;
+    let p = spec_pipeline(net, d);
+    let (got, _) = run_gen(&p, vec![10, 11], &params(30)).await;
+    assert_eq!(got, want);
+    // Stop sequences and max_tokens still cut exactly.
+    let (net, _) = FakeNet::new(&[(0, 8, Behave::Honest)]);
+    let (d, _) = draft(0, 8).await;
+    let p = spec_pipeline(net, d);
+    let mut gp = params(10);
+    gp.stop = vec!["<34>".into()];
+    let (out, s) = run_gen(&p, vec![10], &gp).await;
+    assert_eq!((out.as_str(), s.finish), ("<18><26>", FinishReason::Stop));
+    let (out, s) = run_gen(&p, vec![10], &params(3)).await;
+    assert_eq!((out.as_str(), s.completion_tokens), ("<18><26><34>", 3));
+    // EOS ends the generation.
+    let (out, s) = run_gen(&p, vec![-6], &params(10)).await;
+    assert_eq!((out.as_str(), s.finish), ("", FinishReason::Stop));
+}
+
+#[tokio::test]
+async fn draft_failure_falls_back() {
+    let (net, _) = FakeNet::new(&[(0, 8, Behave::Context)]);
+    let (plain, _) = pipeline(net, 0.0);
+    let (want, _) = run_gen(&plain, vec![10], &params(12)).await;
+    let (net, _) = FakeNet::new(&[(0, 8, Behave::Context)]);
+    let (d, blocks) = draft(3, 4).await;
+    blocks.fail.store(true, Ordering::SeqCst);
+    let p = spec_pipeline(net, d);
+    let (got, s) = run_gen(&p, vec![10], &params(12)).await;
+    assert_eq!(got, want);
+    assert_eq!(s.draft_proposed, 0);
+    // One failed attempt, then no more draft calls.
+    assert_eq!(blocks.forwards.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn mismatched_draft_is_refused() {
+    let b = Arc::new(DraftBlocks::default());
+    let other_vocab = Arc::new(DraftHead {
+        n_vocab: 999,
+        shift: 0,
+    });
+    let e = DraftModel::new(other_vocab, b.clone(), &FakeHead, 4)
+        .await
+        .unwrap_err();
+    assert!(e.contains("vocabulary"), "{e}");
+    let other_tokenizer = Arc::new(DraftHead {
+        n_vocab: 1000,
+        shift: 1,
+    });
+    let e = DraftModel::new(other_tokenizer, b, &FakeHead, 4)
+        .await
+        .unwrap_err();
+    assert!(e.contains("tokenizer"), "{e}");
+}
+
+#[tokio::test]
+async fn speculative_sampling_runs_seeded() {
+    // Temperature > 0: the output follows the main model's distribution
+    // (checked statistically in speculative::tests); here the whole loop
+    // runs, is reproducible with a seed, and stays within what the main
+    // model allows (top-k 1 around its peak makes that exact).
+    let gp = GenerateParams {
+        max_tokens: 30,
+        sampling: SamplingParams {
+            temperature: 0.7,
+            top_k: 3,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: Some(9),
+        },
+        ..Default::default()
+    };
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let (net, _) = FakeNet::new(&[(0, 8, Behave::Honest)]);
+        let (d, _) = draft(3, 4).await;
+        let p = spec_pipeline(net, d);
+        let (_, s) = run_gen(&p, vec![100], &gp).await;
+        assert!(s.draft_proposed > 0 && s.draft_accepted > 0);
+        runs.push(s.completion_ids);
+    }
+    assert_eq!(runs[0], runs[1], "seeded runs differ");
+    // Each token is within top-3 of the main model: |t - (prev + 8)| <= 1.
+    let mut prev = 100;
+    for &t in &runs[0] {
+        assert!((t - (prev + 8)).abs() <= 1, "{t} after {prev}");
+        prev = t;
+    }
 }
 
 #[test]

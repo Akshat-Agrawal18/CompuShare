@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #include "log.hpp"
 
@@ -140,14 +141,7 @@ uint32_t BlocksModel::session_length(const proto::SessionId& id) const {
 void BlocksModel::forward(const proto::SessionId& id, uint32_t pos, const float* in,
                           uint32_t n_tokens, float* out, const std::function<void()>& validate) {
     Session& s = get(id);
-    if (pos > s.len) {
-        fail(ErrorCode::BadArg, "pos " + std::to_string(pos) + " > session length " +
-                                    std::to_string(s.len));
-    }
-    if (n_tokens == 0 || uint64_t(pos) + n_tokens > s.n_ctx) {
-        fail(ErrorCode::Budget, "pos + n_tokens = " + std::to_string(uint64_t(pos) + n_tokens) +
-                                    " exceeds session n_ctx " + std::to_string(s.n_ctx));
-    }
+    check_step(s, pos, n_tokens);
     const uint32_t old_len = s.len;
     const uint32_t end = pos + n_tokens;
     // Cells this step overwrites that hold accepted data (pos < len means
@@ -173,6 +167,119 @@ void BlocksModel::forward(const proto::SessionId& id, uint32_t pos, const float*
         if (std::max(pos, old_len) < end) zero_cells(s, std::max(pos, old_len), end);
         s.len = old_len;
         throw;
+    }
+}
+
+void BlocksModel::check_step(const Session& s, uint32_t pos, uint32_t n_tokens) const {
+    if (pos > s.len) {
+        fail(ErrorCode::BadArg, "pos " + std::to_string(pos) + " > session length " +
+                                    std::to_string(s.len));
+    }
+    if (n_tokens == 0 || uint64_t(pos) + n_tokens > s.n_ctx) {
+        fail(ErrorCode::Budget, "pos + n_tokens = " + std::to_string(uint64_t(pos) + n_tokens) +
+                                    " exceeds session n_ctx " + std::to_string(s.n_ctx));
+    }
+}
+
+namespace {
+// Records the exception being handled as a batch item's error.
+void record_failure(BlocksModel::BatchItem& it) {
+    try {
+        throw;
+    } catch (const Failure& f) {
+        it.code = static_cast<uint32_t>(f.code);
+        it.message = f.what();
+    } catch (const std::bad_alloc&) {
+        it.code = static_cast<uint32_t>(ErrorCode::Budget);
+        it.message = "out of memory";
+    } catch (const std::exception& e) {
+        it.code = static_cast<uint32_t>(ErrorCode::Internal);
+        it.message = e.what();
+    } catch (...) {
+        it.code = static_cast<uint32_t>(ErrorCode::Internal);
+        it.message = "unknown failure";
+    }
+}
+}  // namespace
+
+void BlocksModel::forward_batch(std::vector<BatchItem>& items) {
+    std::vector<Pending> group;
+    uint32_t rows = 0;
+    const auto flush = [&] {
+        if (!group.empty()) run_group(group);
+        group.clear();
+        rows = 0;
+    };
+    for (BatchItem& it : items) {
+        if (it.code != 0) continue;
+        try {
+            Session& s = get(it.id);
+            check_step(s, it.pos, it.n_tokens);
+            if (it.n_tokens > kUbatch) {
+                // Longer than one graph: chunked like a FORWARD of its own.
+                flush();
+                forward(it.id, it.pos, it.in, it.n_tokens, it.out, it.validate);
+                continue;
+            }
+            if (rows + it.n_tokens > kUbatch || group.size() >= kMaxGraphEntries) flush();
+            Pending p;
+            p.item = &it;
+            p.s = &s;
+            group.push_back(std::move(p));
+            rows += it.n_tokens;
+        } catch (...) {
+            record_failure(it);
+        }
+    }
+    flush();
+}
+
+void BlocksModel::rollback(Pending& p) const {
+    // As in forward(): restore overwritten cells, zero the new ones.
+    const uint32_t pos = p.item->pos;
+    if (pos < p.keep_hi) load_cells(*p.s, pos, p.keep_hi, p.saved);
+    if (std::max(pos, p.old_len) < p.end) zero_cells(*p.s, std::max(pos, p.old_len), p.end);
+    p.s->len = p.old_len;
+}
+
+void BlocksModel::run_group(std::vector<Pending>& group) {
+    try {
+        for (Pending& p : group) {
+            p.old_len = p.s->len;
+            p.end = p.item->pos + p.item->n_tokens;
+            p.keep_hi = std::min(p.old_len, p.end);
+            if (p.item->pos < p.keep_hi) p.saved = save_cells(*p.s, p.item->pos, p.keep_hi);
+        }
+    } catch (...) {
+        // Nothing was written yet.
+        for (Pending& p : group) record_failure(*p.item);
+        return;
+    }
+    try {
+        for (Pending& p : group) p.s->len = p.item->pos;  // truncate
+        if (group.size() == 1) {
+            // Exactly FORWARD's graph.
+            Pending& p = group[0];
+            run_ubatch(*p.s, p.item->pos, p.item->in, p.item->n_tokens, p.item->out);
+        } else {
+            run_graph(group);
+        }
+        for (Pending& p : group) p.s->len = p.end;
+    } catch (...) {
+        for (Pending& p : group) {
+            rollback(p);
+            record_failure(*p.item);
+        }
+        return;
+    }
+    for (Pending& p : group) {
+        if (!p.item->validate) continue;
+        try {
+            p.item->validate();
+        } catch (...) {
+            rollback(p);
+            record_failure(*p.item);
+        }
     }
 }
 
@@ -338,6 +445,183 @@ void BlocksModel::run_ubatch(Session& s, uint32_t pos, const float* in, uint32_t
         ggml_backend_tensor_set(mask, mask_.data(), 0, mask_.size() * sizeof(float));
     });
     ggml_backend_tensor_get(x, out, 0, size_t(E) * n * sizeof(float));
+}
+
+void BlocksModel::run_graph(std::vector<Pending>& group) {
+    const int64_t E = hp_.n_embd;
+    const int64_t D = hp_.head_dim;
+    const int64_t H = hp_.n_head;
+    const int64_t HKV = hp_.n_head_kv;
+    const int64_t Q = hp_.n_embd_q();
+    const int64_t KV = hp_.n_embd_kv();
+    const size_t f16 = ggml_type_size(GGML_TYPE_F16);
+
+    struct Part {
+        Session* s;
+        uint32_t pos, n, off;
+        int64_t n_kv;
+        ggml_tensor* mask;
+        Pending* p;
+    };
+    // Rows of multi-row entries first, then the single-row ones (see mm).
+    std::vector<Part> parts;
+    uint32_t total = 0, n_multi = 0;
+    for (Pending& p : group) {
+        if (p.item->n_tokens > 1) n_multi += p.item->n_tokens;
+    }
+    uint32_t off_multi = 0, off_single = n_multi;
+    for (Pending& p : group) {
+        const uint32_t pos = p.item->pos, n = p.item->n_tokens, used = pos + n;
+        const int64_t n_kv = std::min<int64_t>(
+            p.s->n_ctx, std::max<uint32_t>(kKvPad, (used + kKvPad - 1) / kKvPad * kKvPad));
+        uint32_t& off = n > 1 ? off_multi : off_single;
+        parts.push_back(Part{p.s, pos, n, off, n_kv, nullptr, &p});
+        off += n;
+        total += n;
+    }
+    // In row order: the attention outputs are concatenated in this order.
+    std::stable_sort(parts.begin(), parts.end(),
+                     [](const Part& a, const Part& b) { return a.off < b.off; });
+    const uint32_t n_single = total - n_multi;
+
+    Compute::Graph g = compute_.begin_graph();
+    struct GraphGuard {
+        Compute& c;
+        Compute::Graph& g;
+        ~GraphGuard() { c.end_graph(g); }
+    } guard{compute_, g};
+    ggml_context* ctx = g.ctx;
+
+    ggml_tensor* x_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, total);
+    ggml_set_input(x_in);
+    ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total);
+    ggml_set_input(inp_pos);
+    for (Part& p : parts) {
+        p.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_kv, p.n);
+        ggml_set_input(p.mask);
+    }
+
+    // Weight matmul over all rows. ggml's CPU backend uses a different
+    // kernel for a single row (the vec_dot path) than for several (tinyBLAS
+    // when src1 is contiguous), and the two round differently. So that every
+    // entry gets exactly the result its own FORWARD would, the single-row
+    // entries' rows go through a strided (non-contiguous) copy, which takes
+    // the vec_dot path, and the multi-row entries' rows stay contiguous.
+    const auto mm = [&](ggml_tensor* w, ggml_tensor* in) -> ggml_tensor* {
+        if (n_single == 0) return ggml_mul_mat(ctx, w, in);
+        const int64_t K = in->ne[0];
+        ggml_tensor* pad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K + 16, n_single);
+        ggml_set_input(pad);  // allocated by the graph; only the view is written and read
+        ggml_tensor* dst = ggml_view_2d(ctx, pad, K, n_single, pad->nb[1], 0);
+        ggml_tensor* src = ggml_view_2d(ctx, in, K, n_single, in->nb[1], in->nb[1] * n_multi);
+        ggml_tensor* strided = ggml_cpy(ctx, src, dst);
+        ggml_tensor* singles = ggml_mul_mat(ctx, w, strided);
+        if (n_multi == 0) return singles;
+        ggml_tensor* multi =
+            ggml_mul_mat(ctx, w, ggml_view_2d(ctx, in, K, n_multi, in->nb[1], 0));
+        return ggml_concat(ctx, multi, singles, 1);
+    };
+
+    // Row-wise work (norms, projections, RoPE, FFN) runs once over all
+    // rows; attention runs per session over its own cache.
+    ggml_tensor* x = x_in;
+    for (size_t li = 0; li < layers_.size(); ++li) {
+        const Layer& L = layers_[li];
+        ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp_.rms_eps), L.attn_norm);
+
+        ggml_tensor *q = nullptr, *k = nullptr, *v = nullptr;
+        if (L.wqkv != nullptr) {
+            ggml_tensor* qkv = add_bias(ctx, mm(L.wqkv, cur), L.bqkv);
+            q = ggml_cont(ctx, ggml_view_2d(ctx, qkv, Q, total, qkv->nb[1], 0));
+            k = ggml_cont(ctx, ggml_view_2d(ctx, qkv, KV, total, qkv->nb[1], ggml_row_size(qkv->type, Q)));
+            v = ggml_cont(ctx, ggml_view_2d(ctx, qkv, KV, total, qkv->nb[1], ggml_row_size(qkv->type, Q + KV)));
+            q = add_bias(ctx, q, L.bq);
+            k = add_bias(ctx, k, L.bk);
+            v = add_bias(ctx, v, L.bv);
+        } else {
+            q = add_bias(ctx, mm(L.wq, cur), L.bq);
+            k = add_bias(ctx, mm(L.wk, cur), L.bk);
+            v = add_bias(ctx, mm(L.wv, cur), L.bv);
+        }
+        q = ggml_reshape_3d(ctx, q, D, H, total);
+        k = ggml_reshape_3d(ctx, k, D, HKV, total);
+        v = ggml_reshape_2d(ctx, v, KV, total);
+
+        q = ggml_rope_ext(ctx, q, inp_pos, rope_freqs_, static_cast<int>(D), hp_.rope_type,
+                          static_cast<int>(hp_.rope_n_ctx_orig), hp_.rope_freq_base,
+                          hp_.rope_freq_scale, hp_.rope_ext_factor, hp_.rope_attn_factor,
+                          hp_.rope_beta_fast, hp_.rope_beta_slow);
+        k = ggml_rope_ext(ctx, k, inp_pos, rope_freqs_, static_cast<int>(D), hp_.rope_type,
+                          static_cast<int>(hp_.rope_n_ctx_orig), hp_.rope_freq_base,
+                          hp_.rope_freq_scale, hp_.rope_ext_factor, hp_.rope_attn_factor,
+                          hp_.rope_beta_fast, hp_.rope_beta_slow);
+
+        ggml_tensor* o_all = nullptr;
+        for (const Part& p : parts) {
+            ggml_tensor* kc = p.s->k[li];
+            ggml_tensor* vc = p.s->v[li];
+            const int64_t n = p.n;
+            ggml_tensor* qi = ggml_view_3d(ctx, q, D, H, n, q->nb[1], q->nb[2], q->nb[2] * p.off);
+            ggml_tensor* ki = ggml_view_3d(ctx, k, D, HKV, n, k->nb[1], k->nb[2], k->nb[2] * p.off);
+            ggml_tensor* vi = ggml_view_2d(ctx, v, KV, n, v->nb[1], v->nb[1] * p.off);
+
+            ggml_tensor* k_dst = ggml_view_1d(ctx, kc, n * KV, ggml_row_size(kc->type, KV) * p.pos);
+            ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ki, k_dst));
+            ggml_tensor* v_dst = ggml_view_2d(ctx, vc, n, KV, vc->nb[1], f16 * p.pos);
+            ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, vi), v_dst));
+
+            ggml_tensor* kview = ggml_view_3d(ctx, kc, D, HKV, p.n_kv, ggml_row_size(kc->type, D),
+                                              kc->nb[1], 0);
+            ggml_tensor* vview = ggml_view_3d(ctx, vc, p.n_kv, D, HKV, vc->nb[1], vc->nb[1] * D, 0);
+            ggml_tensor* qp = ggml_permute(ctx, qi, 0, 2, 1, 3);
+            ggml_tensor* kp = ggml_permute(ctx, kview, 0, 2, 1, 3);
+            ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
+            kq = ggml_soft_max_ext(ctx, kq, p.mask, hp_.kq_scale, 0.0f);
+            ggml_tensor* kqv = ggml_mul_mat(ctx, vview, kq);
+            ggml_tensor* o = ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), Q, n);
+            o_all = o_all == nullptr ? o : ggml_concat(ctx, o_all, o, 1);
+        }
+        ggml_tensor* o = add_bias(ctx, mm(L.wo, o_all), L.bo);
+        ggml_tensor* x2 = ggml_add(ctx, o, x);
+
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, x2, hp_.rms_eps), L.ffn_norm);
+        ggml_tensor* gt = add_bias(ctx, mm(L.gate, cur), L.gate_b);
+        ggml_tensor* up = add_bias(ctx, mm(L.up, cur), L.up_b);
+        ggml_tensor* h = ggml_mul(ctx, ggml_silu(ctx, gt), up);
+        ggml_tensor* d = add_bias(ctx, mm(L.down, h), L.down_b);
+        x = ggml_add(ctx, d, x2);
+    }
+    ggml_set_output(x);
+    ggml_build_forward_expand(g.gf, x);
+
+    std::vector<float> in(size_t(E) * total);
+    std::vector<int32_t> pos(total);
+    std::vector<std::vector<float>> masks(parts.size());
+    const float ninf = -std::numeric_limits<float>::infinity();
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        const Part& p = parts[pi];
+        std::memcpy(in.data() + size_t(p.off) * E, p.p->item->in, size_t(p.n) * E * sizeof(float));
+        for (uint32_t i = 0; i < p.n; ++i) pos[p.off + i] = static_cast<int32_t>(p.pos + i);
+        masks[pi].assign(size_t(p.n_kv) * p.n, 0.0f);
+        for (uint32_t i = 0; i < p.n; ++i) {
+            float* row = masks[pi].data() + size_t(i) * p.n_kv;
+            for (int64_t j = int64_t(p.pos) + i + 1; j < p.n_kv; ++j) row[j] = ninf;
+        }
+    }
+    compute_.run(g, [&] {
+        ggml_backend_tensor_set(x_in, in.data(), 0, in.size() * sizeof(float));
+        ggml_backend_tensor_set(inp_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+        for (size_t pi = 0; pi < parts.size(); ++pi) {
+            ggml_backend_tensor_set(parts[pi].mask, masks[pi].data(), 0, masks[pi].size() * sizeof(float));
+        }
+    });
+    std::vector<float> out(size_t(E) * total);
+    ggml_backend_tensor_get(x, out.data(), 0, out.size() * sizeof(float));
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        const Part& p = parts[pi];
+        std::memcpy(p.p->item->out, out.data() + size_t(p.off) * E, size_t(p.n) * E * sizeof(float));
+    }
 }
 
 }  // namespace cs

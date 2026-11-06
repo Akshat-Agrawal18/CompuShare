@@ -38,6 +38,28 @@ void check_request(const P::Request& r) {
     if (const auto* tk = std::get_if<P::TokenizeReq>(&r)) require(P::valid_utf8(tk->text));
     if (const auto* fw = std::get_if<P::ForwardReq>(&r)) check_tensor(fw->tensor);
     if (const auto* lg = std::get_if<P::LogitsReq>(&r)) check_tensor(lg->tensor);
+    if (const auto* fb = std::get_if<P::ForwardBatchReq>(&r)) {
+        require(!fb->entries.empty() && fb->entries.size() <= P::kMaxBatchEntries);
+        // Entries tile the payload: no overlap, nothing left over.
+        std::vector<P::BatchResult> res;
+        for (const auto& e : fb->entries) {
+            check_tensor(e.tensor);
+            P::BatchResult br;
+            br.dtype = e.tensor.dtype;
+            br.n_tokens = e.tensor.n_tokens;
+            br.n_embd = e.tensor.n_embd;
+            br.data.resize(e.tensor.n_elements());
+            e.tensor.to_f32(br.data.data());
+            if (e.pos % 2 == 1) {  // exercise the error encoding too
+                br.code = P::ErrorCode::BadArg;
+                br.message.assign(reinterpret_cast<const char*>(e.session.data()), e.session.size());
+                br.data.clear();
+            }
+            res.push_back(std::move(br));
+        }
+        const auto f = P::encode_tensor_batch(1, res);
+        require(f.size() >= P::kHeaderSize + 4);
+    }
 }
 
 }  // namespace

@@ -20,4 +20,7 @@ pub mod codec;
 mod winjob;
 
 pub use client::{DEFAULT_ENV_ALLOWLIST, Engine, EngineConfig, EngineError};
-pub use codec::{EngineErrorCode, HelloInfo, LoadMode, LoadParams, Logits, ModelInfo, Stats};
+pub use codec::{
+    BatchEntry, BatchResult, EngineErrorCode, HelloInfo, LoadMode, LoadParams, Logits, ModelInfo,
+    Stats,
+};

@@ -176,6 +176,14 @@ can be turned back into text.
   public network, opt-in in private swarms). Nothing reputational is
   gossiped.
 
+- Providers batch steps from concurrent sessions into one engine call. This
+  raises a provider's total throughput under load, but does not speed up a
+  single stream. Consumers can set `[consumer] draft_model` to a small model
+  with the same tokenizer and decode speculatively. On high-latency links
+  with a good draft, expect about 1.5 to 3 times more tokens per second; with
+  a poor draft, expect nothing. See
+  [operations](docs/operations.md#batching-and-speculative-decoding).
+
 More: [architecture](docs/architecture.md),
 [threat model](docs/threat-model.md), [peer protocol](docs/protocol.md),
 [engine](docs/engine.md), [engine pipe protocol](docs/engine-ipc.md),

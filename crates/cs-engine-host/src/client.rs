@@ -11,8 +11,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use cs_proto::{DType, Tensor};
 
 use crate::codec::{
-    self, CodecError, DEFAULT_MAX_FRAME, EngineErrorCode, HEADER_LEN, HelloInfo, LoadMode,
-    LoadParams, Logits, MIN_MAX_FRAME, ModelInfo, MsgType, Request, Response, Stats,
+    self, BatchEntry, BatchResult, CodecError, DEFAULT_MAX_FRAME, EngineErrorCode, HEADER_LEN,
+    HelloInfo, LoadMode, LoadParams, Logits, MIN_MAX_FRAME, ModelInfo, MsgType, Request, Response,
+    Stats,
 };
 
 /// Environment variables passed through to the engine by default. The
@@ -544,6 +545,77 @@ impl Engine {
             }
             other => Err(self.unexpected(other).await),
         }
+    }
+
+    /// Run several sessions' steps in one FORWARD_BATCH (blocks mode). The
+    /// outer error is for the whole request (the engine may have died); the
+    /// inner results are per entry, in order, with FORWARD's semantics: a
+    /// failed entry leaves its session unchanged. A per-entry INTERNAL is
+    /// fatal: the engine is killed and the whole call fails.
+    pub async fn forward_batch(
+        &mut self,
+        entries: &[BatchEntry],
+    ) -> Result<Vec<Result<Tensor, EngineError>>, EngineError> {
+        if entries.is_empty() || entries.len() > codec::MAX_BATCH_ENTRIES {
+            return Err(EngineError::InvalidRequest(format!(
+                "a batch has 1..={} entries",
+                codec::MAX_BATCH_ENTRIES
+            )));
+        }
+        for (i, e) in entries.iter().enumerate() {
+            self.check_hidden(&e.tensor)?;
+            if e.pos.checked_add(e.tensor.n_tokens()).is_none() {
+                return Err(EngineError::InvalidRequest(
+                    "pos + n_tokens overflows".into(),
+                ));
+            }
+            if entries[..i].iter().any(|o| o.id == e.id) {
+                return Err(EngineError::InvalidRequest(
+                    "a session appears twice in one batch".into(),
+                ));
+            }
+        }
+        let req = Request::ForwardBatch(entries.to_vec());
+        let results = match self.call(req).await? {
+            Response::TensorBatch(r) => r,
+            other => return Err(self.unexpected(other).await),
+        };
+        if results.len() != entries.len() {
+            return Err(self
+                .violation(format!(
+                    "TENSOR_BATCH has {} entries for {}",
+                    results.len(),
+                    entries.len()
+                ))
+                .await);
+        }
+        let mut out = Vec::with_capacity(results.len());
+        for (e, r) in entries.iter().zip(results) {
+            match r {
+                BatchResult::Ok(t) => {
+                    let want = &e.tensor;
+                    if t.n_tokens() != want.n_tokens()
+                        || t.dtype() != want.dtype()
+                        || t.n_embd() != want.n_embd()
+                    {
+                        return Err(self
+                            .violation(format!("FORWARD_BATCH returned {t:?} for {want:?}"))
+                            .await);
+                    }
+                    out.push(Ok(t));
+                }
+                BatchResult::Err { code, message } => {
+                    let err = EngineError::Engine { code, message };
+                    if err.is_fatal() {
+                        tracing::error!(error = %err, "fatal engine error in a batch entry");
+                        self.kill(&err.to_string()).await;
+                        return Err(err);
+                    }
+                    out.push(Err(err));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Apply the output head (head mode).

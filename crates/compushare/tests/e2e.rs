@@ -349,3 +349,61 @@ async fn openai_api_through_the_swarm() {
     assert_eq!(code, 400);
     drop((a, b, api));
 }
+
+/// Turn on speculative decoding for a node's consumer side.
+fn set_draft(n: &Node, draft: &str) {
+    let p = n.home.path().join("config/config.toml");
+    let cfg = std::fs::read_to_string(&p).unwrap();
+    let mut out: Vec<String> = cfg
+        .lines()
+        .filter(|l| !l.starts_with("draft_model ="))
+        .map(str::to_owned)
+        .collect();
+    let i = out
+        .iter()
+        .position(|l| l.starts_with("draft_tokens ="))
+        .unwrap_or_else(|| panic!("unexpected config layout:\n{cfg}"));
+    out[i] = format!("draft_model = {draft:?}\ndraft_tokens = 3");
+    std::fs::write(&p, out.join("\n") + "\n").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speculative_chat_matches_plain_chat() {
+    let s = Swarm::new();
+    let (a, b, boot) = s.start().await;
+    let args = [
+        "chat",
+        "--prompt",
+        "A",
+        "--raw",
+        "--temperature",
+        "0",
+        "--max-tokens",
+        "12",
+        "--listen",
+        LOCAL,
+        "--bootstrap",
+        &boot,
+        "--verbose",
+    ];
+    let (ok, plain, err) = s.consumer.run(&args, Duration::from_secs(120)).await;
+    assert!(ok, "plain chat failed: {err}\n{}\n{}", a.log(), b.log());
+    assert!(!err.contains("[speculative:"), "{err}");
+    // The mock draft is the same fake model, so every draft is accepted.
+    let draft = s.dir.path().join("tiny.gguf");
+    set_draft(&s.consumer, &draft.to_string_lossy());
+    let (ok, spec, err) = s.consumer.run(&args, Duration::from_secs(120)).await;
+    assert!(
+        ok,
+        "speculative chat failed: {err}\n{}\n{}",
+        a.log(),
+        b.log()
+    );
+    assert_eq!(spec, plain, "stderr: {err}");
+    assert!(err.contains("12 new tokens"), "{err}");
+    assert!(err.contains("[speculative:"), "{err}");
+    // A missing draft file is refused before any generation.
+    set_draft(&s.consumer, "/nonexistent/draft.gguf");
+    let (ok, _, err) = s.consumer.run(&args, Duration::from_secs(60)).await;
+    assert!(!ok && err.contains("draft_model"), "{err}");
+}
