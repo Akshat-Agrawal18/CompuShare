@@ -106,12 +106,12 @@ jobs:
           CS_ENGINE_BIN: ${{ github.workspace }}/engine/build/cs-engine
           CS_TEST_MODEL: ${{ github.workspace }}/build/models/tiny-f32.gguf
           CS_TEST_REQUIRE_NUMPY: "1"
-        run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture
+        run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture --test-threads 1
       - name: Real-engine e2e (Q8_0)
         env:
           CS_ENGINE_BIN: ${{ github.workspace }}/engine/build/cs-engine
           CS_TEST_MODEL: ${{ github.workspace }}/build/models/tiny-q8_0.gguf
-        run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture
+        run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture --test-threads 1
 
   engine-sanitizers:
     runs-on: ubuntu-24.04

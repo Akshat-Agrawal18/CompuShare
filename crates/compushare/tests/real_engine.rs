@@ -229,6 +229,21 @@ fn failovers(stderr: &str) -> u32 {
         .unwrap()
 }
 
+/// A node whose engine runs one CPU thread. The tests run up to five
+/// engines at once; with the default (one thread per core each) ggml's
+/// spinning thread pools starve each other and a token takes seconds.
+fn real_node(engine: &Path) -> Node {
+    let n = Node::new(engine);
+    let p = n.home.path().join("config/config.toml");
+    let cfg = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        cfg.contains("threads = 0"),
+        "unexpected config layout:\n{cfg}"
+    );
+    std::fs::write(&p, cfg.replacen("threads = 0", "threads = 1", 1)).unwrap();
+    n
+}
+
 /// An admin that publishes the model and serves the first half, plus
 /// member nodes that hold only the signed manifest.
 struct RealSwarm {
@@ -245,7 +260,7 @@ impl RealSwarm {
         let dir = tempfile::tempdir().unwrap();
         let model = env.model.to_string_lossy().into_owned();
         let csm = dir.path().join("model.csm").to_string_lossy().into_owned();
-        let admin = Node::new(&env.engine);
+        let admin = real_node(&env.engine);
         admin.run_ok(&["swarm", "create", "--name", "real"]);
         let added = admin.run_ok(&["models", "add", &model, "--name", "tiny"]);
         let n_layer: u32 = added
@@ -267,7 +282,7 @@ impl RealSwarm {
             .trim_end_matches('.')
             .to_owned();
         let join = |role: &str| {
-            let n = Node::new(&env.engine);
+            let n = real_node(&env.engine);
             let inv = admin.run_ok(&["swarm", "invite", "--key", &n.node_key(), "--role", role]);
             n.run_ok(&["swarm", "join", inv.trim()]);
             n.run_ok(&["models", "trust", "admin", &pubkey]);
@@ -427,9 +442,10 @@ async fn real_engine_failover_mid_generation() {
 
     let Ok(st) = tokio::time::timeout(Duration::from_secs(180), chat.child.wait()).await else {
         panic!(
-            "chat hung after the kill:\n{}\nreplacement:\n{}",
+            "chat hung after the kill:\n{}\nreplacement:\n{}\nadmin:\n{}",
             chat.log(),
-            b[1 - victim].log()
+            b[1 - victim].log(),
+            a.log()
         );
     };
     let st = st.unwrap();
