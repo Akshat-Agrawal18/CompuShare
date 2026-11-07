@@ -8,7 +8,7 @@ everything with minisign, and creates a GitHub release.
 | Platform | Runner | Archive |
 | --- | --- | --- |
 | Linux x86_64 | `ubuntu-24.04` | `compushare-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS Apple silicon | `macos-14` | `compushare-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| macOS Apple silicon | `macos-15` | `compushare-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
 | Windows x86_64 | `windows-2022` | `compushare-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
 
 Each archive holds one folder with `compushare`, `cs-engine`, `LICENSE` and
