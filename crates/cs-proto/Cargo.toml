@@ -1,0 +1,20 @@
+[package]
+name = "cs-proto"
+description = "CompuShare v2 peer-to-peer wire formats: strict canonical encoding, framing and protocol messages."
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+futures.workspace = true
+ed25519-dalek.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+futures = { workspace = true, features = ["executor"] }
+
+[lints]
+workspace = true

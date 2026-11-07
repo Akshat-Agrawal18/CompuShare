@@ -1,0 +1,22 @@
+[package]
+name = "cs-engine-host-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: excluded from the main workspace (nightly + cargo-fuzz).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cs-engine-host = { path = ".." }
+
+[[bin]]
+name = "engine_codec"
+path = "fuzz_targets/engine_codec.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,1166 @@
+//! The consumer pipeline.
+//!
+//! The head engine runs locally (tokenize, embed, logits). Hidden states go
+//! through a chain of providers chosen by [`crate::route`]. Every hop keeps
+//! the inputs it was sent, so that:
+//!
+//! - **failover**: when a provider errors or times out, a replacement for
+//!   the same range gets a new session and the hop's inputs are replayed
+//!   from `pos = 0`; if no provider serves that exact range, the whole route
+//!   is replanned and every token so far is replayed through the new chain;
+//! - **audit**: on a random fraction of steps a second provider for the same
+//!   range recomputes the step (catching up on inputs it has not seen) and
+//!   the outputs are compared with a relative tolerance. On a mismatch both
+//!   are recorded and the less trusted one is never used again; if that is
+//!   the primary, the auditor (already in sync) takes over the hop.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use cs_net::{NetError, NetHandle, PeerId, RecordInfo};
+use cs_proto::forward::{ForwardRequest, ForwardResponse, MAX_FORWARD_TENSOR_BYTES};
+use cs_proto::session::{SessionRequest, SessionResponse};
+use cs_proto::tensor::MAX_N_TOKENS;
+use cs_proto::{DType, ErrorCode, LayerRange, ManifestId, SessionId, Tensor};
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+use crate::engine::{EngineFailure, HeadEngine};
+use crate::route::{self, RouteConfig, RouteRequest};
+use crate::sampling::{Rng, Sampler, SamplingParams};
+use crate::speculative::{self, DraftModel, DraftSession};
+use crate::stats::LocalStats;
+use crate::text::{StopMatcher, Utf8Stream};
+
+/// The network as the pipeline sees it.
+#[async_trait]
+pub trait Transport: Send + Sync + 'static {
+    /// Verified records for a model.
+    async fn find_records(&self, manifest: ManifestId) -> Vec<RecordInfo>;
+    /// Session request.
+    async fn session(&self, peer: PeerId, req: SessionRequest)
+    -> Result<SessionResponse, NetError>;
+    /// Forward request.
+    async fn forward(&self, peer: PeerId, req: ForwardRequest)
+    -> Result<ForwardResponse, NetError>;
+}
+
+#[async_trait]
+impl Transport for NetHandle {
+    async fn find_records(&self, manifest: ManifestId) -> Vec<RecordInfo> {
+        NetHandle::find_records(self, manifest).await
+    }
+    async fn session(
+        &self,
+        peer: PeerId,
+        req: SessionRequest,
+    ) -> Result<SessionResponse, NetError> {
+        NetHandle::session(self, peer, req).await
+    }
+    async fn forward(
+        &self,
+        peer: PeerId,
+        req: ForwardRequest,
+    ) -> Result<ForwardResponse, NetError> {
+        NetHandle::forward(self, peer, req).await
+    }
+}
+
+/// Pipeline settings.
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    /// Model.
+    pub manifest_id: ManifestId,
+    /// Route planner weights.
+    pub route: RouteConfig,
+    /// Fraction of steps audited (0 disables).
+    pub audit_rate: f64,
+    /// Largest accepted `‖a − b‖ / ‖a‖` between primary and auditor.
+    pub audit_tolerance: f32,
+    /// Failovers allowed in one generation.
+    pub max_failovers: u32,
+    /// Timeout for one hop's step.
+    pub step_timeout: Duration,
+    /// Most tokens per forward request during prefill.
+    pub prefill_chunk: u32,
+    /// Hard cap on context.
+    pub max_context: u32,
+}
+
+impl PipelineConfig {
+    /// Defaults for a model; audits on (set `audit_rate` to 0 for private
+    /// swarms if wanted).
+    pub fn new(manifest_id: ManifestId) -> Self {
+        Self {
+            manifest_id,
+            route: RouteConfig::default(),
+            audit_rate: 0.05,
+            audit_tolerance: 0.02,
+            max_failovers: 8,
+            step_timeout: Duration::from_secs(120),
+            prefill_chunk: 512,
+            max_context: 8192,
+        }
+    }
+}
+
+/// One generation request.
+#[derive(Debug, Clone)]
+pub struct GenerateParams {
+    /// Most new tokens.
+    pub max_tokens: u32,
+    /// Sampling.
+    pub sampling: SamplingParams,
+    /// Stop sequences.
+    pub stop: Vec<String>,
+    /// Prepend BOS when tokenizing.
+    pub add_bos: bool,
+    /// Let the tokenizer parse special tokens in the prompt.
+    pub parse_special: bool,
+}
+
+impl Default for GenerateParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 256,
+            sampling: SamplingParams::default(),
+            stop: Vec::new(),
+            add_bos: true,
+            parse_special: false,
+        }
+    }
+}
+
+/// Why generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// A stop sequence or end-of-sequence token.
+    Stop,
+    /// `max_tokens` or the context limit.
+    Length,
+    /// The receiver went away.
+    Cancelled,
+}
+
+/// What happened during a generation.
+#[derive(Debug, Clone, Serialize)]
+pub struct GenSummary {
+    /// Prompt tokens.
+    pub prompt_tokens: u32,
+    /// Generated tokens.
+    pub completion_tokens: u32,
+    /// Generated token ids (end-of-sequence excluded).
+    pub completion_ids: Vec<i32>,
+    /// Why it ended.
+    pub finish: FinishReason,
+    /// Hops replaced.
+    pub failovers: u32,
+    /// Steps audited.
+    pub audits: u32,
+    /// Audits that disagreed.
+    pub audit_mismatches: u32,
+    /// Final route: peer and layers.
+    pub route: Vec<(String, u32, u32)>,
+    /// Draft tokens proposed (speculative decoding; 0 without a draft).
+    pub draft_proposed: u32,
+    /// Draft tokens the main model accepted.
+    pub draft_accepted: u32,
+}
+
+/// Streamed output.
+#[derive(Debug, Clone)]
+pub enum GenEvent {
+    /// Generated text.
+    Text(String),
+}
+
+/// Generation failures.
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    /// No chain of providers covers the model.
+    #[error("no route: {0}")]
+    NoRoute(String),
+    /// The prompt does not fit.
+    #[error("prompt has {prompt} tokens; the context limit is {limit}")]
+    ContextTooLong {
+        /// Prompt tokens.
+        prompt: u32,
+        /// Limit.
+        limit: u32,
+    },
+    /// Bad request parameters.
+    #[error("invalid parameters: {0}")]
+    InvalidParams(String),
+    /// The local head engine failed.
+    #[error("local engine: {0}")]
+    Engine(#[from] EngineFailure),
+    /// Providers kept failing.
+    #[error("providers failed: {0}")]
+    Providers(String),
+}
+
+/// The consumer.
+pub struct Pipeline {
+    head: Arc<dyn HeadEngine>,
+    net: Arc<dyn Transport>,
+    stats: Arc<LocalStats>,
+    cfg: PipelineConfig,
+    draft: Option<Arc<DraftModel>>,
+}
+
+impl std::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pipeline").field("cfg", &self.cfg).finish()
+    }
+}
+
+#[derive(Debug)]
+enum HopError {
+    /// No replacement for this exact range: plan a new route.
+    Replan,
+    Fatal(PipelineError),
+}
+
+impl From<PipelineError> for HopError {
+    fn from(e: PipelineError) -> Self {
+        HopError::Fatal(e)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Hop {
+    info: RecordInfo,
+    session: SessionId,
+    step: u64,
+    /// Inputs sent so far: (pos, tensor), contiguous from 0.
+    history: Vec<(u32, Tensor)>,
+}
+
+#[derive(Debug)]
+struct Auditor {
+    info: RecordInfo,
+    session: SessionId,
+    step: u64,
+    len: u32,
+}
+
+struct Run<'a> {
+    p: &'a Pipeline,
+    records: Vec<RecordInfo>,
+    hops: Vec<Hop>,
+    auditors: Vec<Option<Auditor>>,
+    exclude: HashSet<PeerId>,
+    n_layer: u32,
+    n_ctx: u32,
+    rng: Rng,
+    failovers: u32,
+    audits: u32,
+    mismatches: u32,
+    /// Sessions to close at the end: (peer, session).
+    opened: Vec<(PeerId, SessionId)>,
+    /// This generation's draft session (speculative decoding).
+    draft_session: Option<DraftSession>,
+    draft_proposed: u32,
+    draft_accepted: u32,
+}
+
+fn rel_diff(a: &Tensor, b: &Tensor) -> f32 {
+    let (x, y) = (a.to_f32(), b.to_f32());
+    if x.len() != y.len() {
+        return f32::INFINITY;
+    }
+    let mut num = 0f64;
+    let mut den = 0f64;
+    for (p, q) in x.iter().zip(&y) {
+        let d = f64::from(*p) - f64::from(*q);
+        num += d * d;
+        den += f64::from(*p) * f64::from(*p);
+    }
+    (num.sqrt() / den.sqrt().max(1e-9)) as f32
+}
+
+impl Pipeline {
+    /// A pipeline over a head engine and a transport.
+    pub fn new(
+        head: Arc<dyn HeadEngine>,
+        net: Arc<dyn Transport>,
+        stats: Arc<LocalStats>,
+        cfg: PipelineConfig,
+    ) -> Self {
+        Self {
+            head,
+            net,
+            stats,
+            cfg,
+            draft: None,
+        }
+    }
+
+    /// Use a local draft model for speculative decoding (checked against
+    /// this pipeline's head with [`DraftModel::new`]).
+    pub fn with_draft(mut self, draft: Arc<DraftModel>) -> Self {
+        self.draft = Some(draft);
+        self
+    }
+
+    /// The draft model, if any.
+    pub fn draft(&self) -> Option<&Arc<DraftModel>> {
+        self.draft.as_ref()
+    }
+
+    /// The head engine.
+    pub fn head(&self) -> &Arc<dyn HeadEngine> {
+        &self.head
+    }
+
+    /// Configuration.
+    pub fn config(&self) -> &PipelineConfig {
+        &self.cfg
+    }
+
+    /// Context limit for prompts plus generated tokens.
+    pub fn context_limit(&self) -> u32 {
+        let t = self.head.info().n_ctx_train;
+        if t == 0 {
+            self.cfg.max_context
+        } else {
+            t.min(self.cfg.max_context)
+        }
+    }
+
+    /// Tokenize `prompt` and generate.
+    pub async fn generate_text(
+        &self,
+        prompt: &str,
+        params: &GenerateParams,
+        tx: mpsc::Sender<GenEvent>,
+    ) -> Result<GenSummary, PipelineError> {
+        let ids = self
+            .head
+            .tokenize(prompt, params.add_bos, params.parse_special)
+            .await?;
+        self.generate(ids, params, tx).await
+    }
+
+    /// Tokenize a rendered chat prompt part by part and generate. Only
+    /// `special` parts may contain control tokens, and only when
+    /// `params.parse_special` is set; message text is always plain.
+    pub async fn generate_parts(
+        &self,
+        parts: &[crate::chat::PromptPart],
+        params: &GenerateParams,
+        tx: mpsc::Sender<GenEvent>,
+    ) -> Result<GenSummary, PipelineError> {
+        let mut ids = Vec::new();
+        let mut first = true;
+        for p in parts.iter().filter(|p| !p.text.is_empty()) {
+            ids.extend(
+                self.head
+                    .tokenize(
+                        &p.text,
+                        params.add_bos && first,
+                        params.parse_special && p.special,
+                    )
+                    .await?,
+            );
+            first = false;
+        }
+        self.generate(ids, params, tx).await
+    }
+
+    /// Generate from prompt token ids, streaming text to `tx`.
+    pub async fn generate(
+        &self,
+        prompt: Vec<i32>,
+        params: &GenerateParams,
+        tx: mpsc::Sender<GenEvent>,
+    ) -> Result<GenSummary, PipelineError> {
+        params
+            .sampling
+            .validate()
+            .map_err(PipelineError::InvalidParams)?;
+        if prompt.is_empty() {
+            return Err(PipelineError::InvalidParams("empty prompt".into()));
+        }
+        let info = self.head.info();
+        let limit = self.context_limit();
+        let plen = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
+        if plen >= limit {
+            return Err(PipelineError::ContextTooLong {
+                prompt: plen,
+                limit,
+            });
+        }
+        let max_new = params.max_tokens.min(limit - plen).max(1);
+        let mut run = Run {
+            p: self,
+            records: Vec::new(),
+            hops: Vec::new(),
+            auditors: Vec::new(),
+            exclude: HashSet::new(),
+            n_layer: info.n_layer,
+            n_ctx: plen + max_new,
+            rng: Rng::from_entropy(),
+            failovers: 0,
+            audits: 0,
+            mismatches: 0,
+            opened: Vec::new(),
+            draft_session: None,
+            draft_proposed: 0,
+            draft_accepted: 0,
+        };
+        let res = run.generate(prompt, params, max_new, &tx).await;
+        run.close_all().await;
+        if let (Some(d), Some(sess)) = (&self.draft, run.draft_session.take()) {
+            d.close(sess).await;
+        }
+        if let (Some(d), Ok(sum)) = (&self.draft, &res)
+            && sum.draft_proposed > 0
+        {
+            let total = d.stats();
+            tracing::info!(
+                proposed = sum.draft_proposed,
+                accepted = sum.draft_accepted,
+                rate = f64::from(sum.draft_accepted) / f64::from(sum.draft_proposed),
+                overall_rate = total.acceptance_rate(),
+                k = total.k,
+                "speculative decoding"
+            );
+        }
+        if let Err(e) = self.stats.save() {
+            tracing::warn!(error = %e, "cannot save peer stats");
+        }
+        res
+    }
+}
+
+impl Run<'_> {
+    fn rows_per_request(&self) -> usize {
+        let n_embd = self.p.head.info().n_embd.max(1) as usize;
+        let by_bytes = MAX_FORWARD_TENSOR_BYTES / (n_embd * DType::F32.size());
+        (self.p.cfg.prefill_chunk as usize)
+            .min(by_bytes)
+            .min(MAX_N_TOKENS as usize)
+            .max(1)
+    }
+
+    async fn generate(
+        &mut self,
+        prompt: Vec<i32>,
+        params: &GenerateParams,
+        max_new: u32,
+        tx: &mpsc::Sender<GenEvent>,
+    ) -> Result<GenSummary, PipelineError> {
+        let head = self.p.head.clone();
+        let info = head.info();
+        self.records = self.p.net.find_records(self.p.cfg.manifest_id).await;
+        self.plan_and_open().await?;
+
+        let mut tokens = prompt;
+        let prompt_tokens = tokens.len() as u32;
+        let chunk = self.rows_per_request();
+        let mut pos = 0usize;
+        let mut hidden = None;
+        while pos < tokens.len() {
+            let end = (pos + chunk).min(tokens.len());
+            let ids = tokens[pos..end].to_vec();
+            hidden = Some(self.step(pos as u32, &ids, &tokens).await?);
+            pos = end;
+        }
+        let mut hidden =
+            hidden.ok_or_else(|| PipelineError::InvalidParams("empty prompt".into()))?;
+
+        let mut sampler = Sampler::new(params.sampling.clone());
+        let mut utf8 = Utf8Stream::new();
+        let mut stops = StopMatcher::new(params.stop.clone());
+        let mut completion = 0u32;
+        let mut draft_rng = Rng::new(0);
+        if let Some(d) = &self.p.draft
+            && max_new > 1
+        {
+            match d.open(self.n_ctx).await {
+                Ok(sess) => {
+                    self.draft_session = Some(sess);
+                    // Derived from the sampler, so a seed fixes the output.
+                    draft_rng = Rng::new(sampler.rng().next_u64() ^ 0x5bd1_e995_7f4a_7c15);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot open a draft session; not speculating")
+                }
+            }
+        }
+        let mut logits = head.logits_last(&hidden).await?;
+        // Tokens chosen but not yet emitted.
+        let mut next = vec![sampler.sample(&mut logits, &tokens)];
+        let finish = 'decode: loop {
+            for tok in next.drain(..) {
+                if tok == info.eos {
+                    break 'decode FinishReason::Stop;
+                }
+                tokens.push(tok);
+                completion += 1;
+                let piece = head.detokenize(&[tok]).await?;
+                let (out, stopped) = stops.push(&utf8.push(&piece));
+                if !out.is_empty() && tx.send(GenEvent::Text(out)).await.is_err() {
+                    break 'decode FinishReason::Cancelled;
+                }
+                if stopped {
+                    break 'decode FinishReason::Stop;
+                }
+                if completion >= max_new {
+                    break 'decode FinishReason::Length;
+                }
+            }
+            // The last token is chosen; the swarm has seen everything before it.
+            let pos = tokens.len() - 1;
+            let last = tokens[pos];
+            let room = (max_new - completion) as usize;
+            if let Some(out) = self
+                .speculate(&tokens, room, params, &mut sampler, &mut draft_rng)
+                .await?
+            {
+                next = out;
+                continue;
+            }
+            hidden = self.step(pos as u32, &[last], &tokens).await?;
+            let mut logits = head.logits_last(&hidden).await?;
+            next.push(sampler.sample(&mut logits, &tokens));
+        };
+        if finish != FinishReason::Cancelled {
+            let (rest, _) = stops.push(&utf8.finish());
+            let rest = if finish == FinishReason::Stop && rest.is_empty() {
+                rest
+            } else {
+                rest + &stops.finish()
+            };
+            if !rest.is_empty() {
+                let _ = tx.send(GenEvent::Text(rest)).await;
+            }
+        }
+        Ok(GenSummary {
+            prompt_tokens,
+            completion_tokens: completion,
+            completion_ids: tokens[prompt_tokens as usize..].to_vec(),
+            finish,
+            failovers: self.failovers,
+            audits: self.audits,
+            audit_mismatches: self.mismatches,
+            route: self
+                .hops
+                .iter()
+                .map(|h| {
+                    (
+                        h.info.peer_id.to_string(),
+                        h.info.record.layers.start(),
+                        h.info.record.layers.end(),
+                    )
+                })
+                .collect(),
+            draft_proposed: self.draft_proposed,
+            draft_accepted: self.draft_accepted,
+        })
+    }
+
+    /// One speculative step after `tokens` (whose last token the swarm has
+    /// not seen): draft up to `room - 1` tokens, check them all in one pass
+    /// and return the tokens to emit. `None` when there is no draft (no
+    /// model, no room, or the draft engine failed, which turns speculation
+    /// off for the rest of this generation).
+    async fn speculate(
+        &mut self,
+        tokens: &[i32],
+        room: usize,
+        params: &GenerateParams,
+        sampler: &mut Sampler,
+        draft_rng: &mut Rng,
+    ) -> Result<Option<Vec<i32>>, PipelineError> {
+        let (Some(d), Some(sess)) = (self.p.draft.clone(), self.draft_session.as_mut()) else {
+            return Ok(None);
+        };
+        let k = (d.k() as usize).min(room.saturating_sub(1));
+        if k == 0 {
+            return Ok(None);
+        }
+        let info = self.p.head.info();
+        let drafts = match d
+            .propose(sess, tokens, k, &params.sampling, info.eos, draft_rng)
+            .await
+        {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(error = %e, "draft model failed; continuing without speculation");
+                if let Some(s) = self.draft_session.take() {
+                    d.close(s).await;
+                }
+                return Ok(None);
+            }
+        };
+        let pos = tokens.len() - 1;
+        let mut ids = Vec::with_capacity(drafts.len() + 1);
+        ids.push(tokens[pos]);
+        ids.extend(drafts.iter().map(|(t, _)| *t));
+        let hidden = self.step(pos as u32, &ids, tokens).await?;
+        let mut flat = self.p.head.logits_all(&hidden).await?;
+        let nv = info.n_vocab as usize;
+        if nv == 0 || flat.len() != ids.len() * nv {
+            return Err(PipelineError::Engine(EngineFailure::BadState(format!(
+                "head returned {} logits for {} rows",
+                flat.len(),
+                ids.len()
+            ))));
+        }
+        let mut history = tokens.to_vec();
+        let mut targets = Vec::with_capacity(ids.len());
+        for (i, row) in flat.chunks_mut(nv).enumerate() {
+            if i > 0 {
+                history.push(ids[i]);
+            }
+            targets.push(params.sampling.dist(row, &history));
+        }
+        let (out, accepted) = speculative::verify(&drafts, &targets, sampler.rng());
+        d.record(drafts.len(), accepted);
+        self.draft_proposed += drafts.len() as u32;
+        self.draft_accepted += accepted as u32;
+        tracing::debug!(proposed = drafts.len(), accepted, "speculative step");
+        Ok(Some(out))
+    }
+
+    fn route_request(&self) -> RouteRequest<'_> {
+        RouteRequest {
+            manifest_id: self.p.cfg.manifest_id,
+            n_layer: self.n_layer,
+            n_ctx: self.n_ctx,
+            exclude: &self.exclude,
+        }
+    }
+
+    fn charge_failover(&mut self, why: &str) -> Result<(), PipelineError> {
+        self.failovers += 1;
+        if self.failovers > self.p.cfg.max_failovers {
+            return Err(PipelineError::Providers(format!(
+                "too many failovers (last: {why})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Plan a route over the known records and open a session on every hop.
+    async fn plan_and_open(&mut self) -> Result<(), PipelineError> {
+        let mut refreshed = false;
+        loop {
+            let plan = route::plan(
+                &self.records,
+                &self.route_request(),
+                &self.p.stats,
+                &self.p.cfg.route,
+            );
+            let Some(plan) = plan else {
+                if !refreshed {
+                    refreshed = true;
+                    self.records = self.p.net.find_records(self.p.cfg.manifest_id).await;
+                    continue;
+                }
+                return Err(PipelineError::NoRoute(format!(
+                    "no chain of providers covers layers 0..{} with context {} ({} usable records)",
+                    self.n_layer,
+                    self.n_ctx,
+                    self.records.len()
+                )));
+            };
+            let mut hops = Vec::with_capacity(plan.len());
+            let mut failed = false;
+            for info in plan {
+                match self.open_session(&info).await {
+                    Ok(session) => hops.push(Hop {
+                        info,
+                        session,
+                        step: 0,
+                        history: Vec::new(),
+                    }),
+                    Err(why) => {
+                        tracing::info!(peer = %info.peer_id, %why, "cannot open session; replanning");
+                        self.exclude.insert(info.peer_id);
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                for h in &hops {
+                    self.close_session(h.info.peer_id, h.session).await;
+                }
+                self.charge_failover("session open failed")?;
+                continue;
+            }
+            tracing::info!(
+                route = ?hops.iter().map(|h| (h.info.peer_id.to_string(), h.info.record.layers.start(), h.info.record.layers.end())).collect::<Vec<_>>(),
+                "route planned"
+            );
+            self.auditors = (0..hops.len()).map(|_| None).collect();
+            self.hops = hops;
+            return Ok(());
+        }
+    }
+
+    async fn open_session(&mut self, info: &RecordInfo) -> Result<SessionId, String> {
+        let req = SessionRequest::Open {
+            manifest_id: self.p.cfg.manifest_id,
+            layers: info.record.layers,
+            n_ctx: self.n_ctx,
+            dtype: DType::F32,
+        };
+        let t = self.p.cfg.step_timeout;
+        match tokio::time::timeout(t, self.p.net.session(info.peer_id, req)).await {
+            Ok(Ok(SessionResponse::Opened {
+                session_id, n_ctx, ..
+            })) if n_ctx == self.n_ctx => {
+                self.opened.push((info.peer_id, session_id));
+                Ok(session_id)
+            }
+            Ok(Ok(SessionResponse::Opened { .. })) => {
+                self.p.stats.failure(&info.peer_id);
+                Err("provider granted a different context".into())
+            }
+            Ok(Ok(SessionResponse::Error(e))) => {
+                if e.code != ErrorCode::Busy {
+                    self.p.stats.failure(&info.peer_id);
+                }
+                Err(e.to_string())
+            }
+            Ok(Ok(other)) => {
+                self.p.stats.failure(&info.peer_id);
+                Err(format!("unexpected response {other:?}"))
+            }
+            Ok(Err(e)) => {
+                self.p.stats.failure(&info.peer_id);
+                Err(e.to_string())
+            }
+            Err(_) => {
+                self.p.stats.failure(&info.peer_id);
+                Err("timeout".into())
+            }
+        }
+    }
+
+    async fn close_session(&self, peer: PeerId, session_id: SessionId) {
+        let f = self
+            .p
+            .net
+            .session(peer, SessionRequest::Close { session_id });
+        let _ = tokio::time::timeout(Duration::from_secs(5), f).await;
+    }
+
+    async fn close_all(&mut self) {
+        let all = std::mem::take(&mut self.opened);
+        let futs = all.into_iter().map(|(p, s)| self.close_session(p, s));
+        futures::future::join_all(futs).await;
+    }
+
+    /// Embed `ids` (at `pos`) and run them through the chain. `tokens` is
+    /// every token so far, used to replay after a replan.
+    async fn step(
+        &mut self,
+        pos: u32,
+        ids: &[i32],
+        tokens: &[i32],
+    ) -> Result<Tensor, PipelineError> {
+        let x = self.p.head.embed(ids).await?;
+        loop {
+            match self.run_chain(pos, x.clone()).await {
+                Ok(h) => return Ok(h),
+                Err(HopError::Fatal(e)) => return Err(e),
+                Err(HopError::Replan) => self.replan_and_replay(&tokens[..pos as usize]).await?,
+            }
+        }
+    }
+
+    async fn run_chain(&mut self, pos: u32, mut x: Tensor) -> Result<Tensor, HopError> {
+        for i in 0..self.hops.len() {
+            x = self.hop_forward(i, pos, x).await?;
+        }
+        Ok(x)
+    }
+
+    async fn replan_and_replay(&mut self, done: &[i32]) -> Result<(), PipelineError> {
+        let old: Vec<(PeerId, SessionId)> = self
+            .hops
+            .iter()
+            .map(|h| (h.info.peer_id, h.session))
+            .collect();
+        for (p, s) in old {
+            self.close_session(p, s).await;
+        }
+        self.records = self.p.net.find_records(self.p.cfg.manifest_id).await;
+        self.plan_and_open().await?;
+        let chunk = self.rows_per_request();
+        let mut pos = 0usize;
+        while pos < done.len() {
+            let end = (pos + chunk).min(done.len());
+            let x = self.p.head.embed(&done[pos..end]).await?;
+            match self.run_chain(pos as u32, x).await {
+                Ok(_) => pos = end,
+                Err(HopError::Fatal(e)) => return Err(e),
+                Err(HopError::Replan) => return Box::pin(self.replan_and_replay(done)).await,
+            }
+        }
+        Ok(())
+    }
+
+    /// Send one request to one provider and check the answer.
+    async fn call(&self, peer: PeerId, req: ForwardRequest) -> Result<(Tensor, f64), String> {
+        let started = Instant::now();
+        let t = self.p.cfg.step_timeout;
+        let r = tokio::time::timeout(t, self.p.net.forward(peer, req.clone())).await;
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        match r {
+            Err(_) => Err("timeout".into()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok(resp)) => {
+                if let Err(m) = resp.check_matches(&req) {
+                    return Err(format!("bad response: {m}"));
+                }
+                match resp {
+                    ForwardResponse::Ok { tensor, .. } => Ok((tensor, ms)),
+                    ForwardResponse::Error(e) => Err(e.to_string()),
+                }
+            }
+        }
+    }
+
+    async fn hop_forward(&mut self, i: usize, pos: u32, x: Tensor) -> Result<Tensor, HopError> {
+        loop {
+            let hop = &self.hops[i];
+            let peer = hop.info.peer_id;
+            let req = ForwardRequest {
+                session_id: hop.session,
+                step: hop.step,
+                pos,
+                tensor: x.clone(),
+            };
+            match self.call(peer, req).await {
+                Ok((out, ms)) => {
+                    self.p.stats.success(&peer, ms);
+                    let hop = &mut self.hops[i];
+                    hop.step += 1;
+                    // Rows at or after `pos` were rejected (regeneration or
+                    // speculative drafts): history keeps only accepted rows.
+                    truncate_history(&mut hop.history, pos);
+                    hop.history.push((pos, x.clone()));
+                    if let Some(a) = self.auditors[i].as_mut() {
+                        a.len = a.len.min(pos);
+                    }
+                    if self.p.cfg.audit_rate > 0.0 && self.rng.next_f64() < self.p.cfg.audit_rate {
+                        match self.audit(i, pos, &out).await {
+                            None => {}
+                            Some(AuditOutcome::Replace(better)) => return Ok(better),
+                            Some(AuditOutcome::Redo) => {
+                                // Neither side could be shown wrong: both are
+                                // out of this run; recompute on someone else.
+                                self.charge_failover("unresolved audit mismatch")?;
+                                self.failover(i).await?;
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+                Err(why) => {
+                    tracing::warn!(%peer, layers = ?(self.hops[i].info.record.layers.start(), self.hops[i].info.record.layers.end()), %why, "provider step failed; failing over");
+                    self.p.stats.failure(&peer);
+                    self.exclude.insert(peer);
+                    self.charge_failover(&why)?;
+                    self.failover(i).await?;
+                }
+            }
+        }
+    }
+
+    /// Replace hop `i` with another provider for the same range and replay
+    /// its inputs.
+    async fn failover(&mut self, i: usize) -> Result<(), HopError> {
+        loop {
+            let current = self.hops[i].info.clone();
+            // An auditor in sync for this hop is the cheapest replacement.
+            if let Some(a) = self.auditors[i].take()
+                && !self.exclude.contains(&a.info.peer_id)
+            {
+                let caught_up = self.hops[i]
+                    .history
+                    .last()
+                    .is_none_or(|(p, t)| a.len == p + t.n_tokens());
+                if caught_up {
+                    let hop = &mut self.hops[i];
+                    hop.info = a.info;
+                    hop.session = a.session;
+                    hop.step = a.step;
+                    return Ok(());
+                }
+                self.auditors[i] = Some(a);
+            }
+            let Some(rep) = route::replacement(
+                &self.records,
+                &current,
+                &self.route_request(),
+                &self.p.stats,
+                &self.p.cfg.route,
+            ) else {
+                return Err(HopError::Replan);
+            };
+            let session = match self.open_session(&rep).await {
+                Ok(s) => s,
+                Err(why) => {
+                    tracing::info!(peer = %rep.peer_id, %why, "replacement refused");
+                    self.exclude.insert(rep.peer_id);
+                    continue;
+                }
+            };
+            let history = self.hops[i].history.clone();
+            let mut step = 0u64;
+            let mut ok = true;
+            for (p, t) in history {
+                let req = ForwardRequest {
+                    session_id: session,
+                    step,
+                    pos: p,
+                    tensor: t,
+                };
+                match self.call(rep.peer_id, req).await {
+                    Ok((_, ms)) => {
+                        self.p.stats.success(&rep.peer_id, ms);
+                        step += 1;
+                    }
+                    Err(why) => {
+                        tracing::info!(peer = %rep.peer_id, %why, "replay failed");
+                        self.p.stats.failure(&rep.peer_id);
+                        self.exclude.insert(rep.peer_id);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                self.close_session(rep.peer_id, session).await;
+                self.charge_failover("replay failed")?;
+                continue;
+            }
+            tracing::info!(old = %current.peer_id, new = %rep.peer_id, "hop replaced");
+            let hop = &mut self.hops[i];
+            hop.info = rep;
+            hop.session = session;
+            hop.step = step;
+            return Ok(());
+        }
+    }
+
+    /// Recompute the step just done on hop `i` with another provider.
+    /// Returns `None` when the audit passed or was inconclusive.
+    async fn audit(&mut self, i: usize, pos: u32, primary_out: &Tensor) -> Option<AuditOutcome> {
+        let primary = self.hops[i].info.clone();
+        if self.auditors[i].as_ref().is_some_and(|a| {
+            self.exclude.contains(&a.info.peer_id) || self.p.stats.is_distrusted(&a.info.peer_id)
+        }) && let Some(a) = self.auditors[i].take()
+        {
+            self.close_session(a.info.peer_id, a.session).await;
+        }
+        if self.auditors[i].is_none() {
+            let rep = route::replacement(
+                &self.records,
+                &primary,
+                &self.route_request(),
+                &self.p.stats,
+                &self.p.cfg.route,
+            )?;
+            let session = self.open_session(&rep).await.ok()?;
+            self.auditors[i] = Some(Auditor {
+                info: rep,
+                session,
+                step: 0,
+                len: 0,
+            });
+        }
+        let mut a = self.auditors[i].take()?;
+        let history = self.hops[i].history.clone();
+        let mut out_a = None;
+        let from = a.len;
+        for (p, t) in history.iter().filter(|(p, _)| *p >= from) {
+            let req = ForwardRequest {
+                session_id: a.session,
+                step: a.step,
+                pos: *p,
+                tensor: t.clone(),
+            };
+            match self.call(a.info.peer_id, req).await {
+                Ok((o, _)) => {
+                    a.step += 1;
+                    a.len = p + t.n_tokens();
+                    if *p == pos {
+                        out_a = Some(o);
+                    }
+                }
+                Err(why) => {
+                    tracing::info!(peer = %a.info.peer_id, %why, "auditor failed");
+                    self.p.stats.failure(&a.info.peer_id);
+                    self.close_session(a.info.peer_id, a.session).await;
+                    return None;
+                }
+            }
+        }
+        let out_a = out_a?;
+        self.audits += 1;
+        let tol = self.p.cfg.audit_tolerance;
+        let d = rel_diff(primary_out, &out_a);
+        if d <= tol {
+            self.p.stats.audit_passed(&primary.peer_id);
+            self.p.stats.audit_passed(&a.info.peer_id);
+            self.auditors[i] = Some(a);
+            return None;
+        }
+        self.mismatches += 1;
+        tracing::warn!(primary = %primary.peer_id, auditor = %a.info.peer_id, diff = d, "audit mismatch");
+        // One disagreement does not say who is wrong. Ask a third provider
+        // when there is one; a loser only ever loses this run, and is
+        // distrusted for good only after repeated confirmed losses.
+        if let Some(t) = self.tiebreak(i, pos, &primary, &a.info).await {
+            let primary_ok = rel_diff(&t, primary_out) <= tol;
+            let auditor_ok = rel_diff(&t, &out_a) <= tol;
+            match (primary_ok, auditor_ok) {
+                (true, false) => {
+                    tracing::warn!(auditor = %a.info.peer_id, "tiebreak: auditor was wrong");
+                    self.p.stats.audit_passed(&primary.peer_id);
+                    self.p.stats.audit_lost(&a.info.peer_id);
+                    self.exclude.insert(a.info.peer_id);
+                    self.close_session(a.info.peer_id, a.session).await;
+                    return None;
+                }
+                (false, true) => {
+                    tracing::warn!(primary = %primary.peer_id, "tiebreak: primary was wrong");
+                    self.p.stats.audit_lost(&primary.peer_id);
+                    self.p.stats.audit_passed(&a.info.peer_id);
+                    self.exclude.insert(primary.peer_id);
+                    // The auditor is in sync and takes over the hop.
+                    let hop = &mut self.hops[i];
+                    hop.info = a.info;
+                    hop.session = a.session;
+                    hop.step = a.step;
+                    return Some(AuditOutcome::Replace(out_a));
+                }
+                _ => {}
+            }
+        }
+        // Unresolved: both leave this run, with a strike that is not saved.
+        self.p.stats.strike(&primary.peer_id);
+        self.p.stats.strike(&a.info.peer_id);
+        self.exclude.insert(primary.peer_id);
+        self.exclude.insert(a.info.peer_id);
+        self.close_session(a.info.peer_id, a.session).await;
+        Some(AuditOutcome::Redo)
+    }
+
+    /// Run hop `i`'s inputs up to `pos` on a provider that is neither the
+    /// primary nor the auditor and return its output for `pos`.
+    async fn tiebreak(
+        &mut self,
+        i: usize,
+        pos: u32,
+        primary: &RecordInfo,
+        auditor: &RecordInfo,
+    ) -> Option<Tensor> {
+        let mut ex = self.exclude.clone();
+        ex.insert(auditor.peer_id);
+        let req = RouteRequest {
+            manifest_id: self.p.cfg.manifest_id,
+            n_layer: self.n_layer,
+            n_ctx: self.n_ctx,
+            exclude: &ex,
+        };
+        let rep = route::replacement(
+            &self.records,
+            primary,
+            &req,
+            &self.p.stats,
+            &self.p.cfg.route,
+        )?;
+        let session = self.open_session(&rep).await.ok()?;
+        let history = self.hops[i].history.clone();
+        let mut out = None;
+        for (step, (p, t)) in (0u64..).zip(history) {
+            let req = ForwardRequest {
+                session_id: session,
+                step,
+                pos: p,
+                tensor: t,
+            };
+            match self.call(rep.peer_id, req).await {
+                Ok((o, ms)) => {
+                    self.p.stats.success(&rep.peer_id, ms);
+                    if p == pos {
+                        out = Some(o);
+                    }
+                }
+                Err(why) => {
+                    tracing::info!(peer = %rep.peer_id, %why, "tiebreak provider failed");
+                    self.p.stats.failure(&rep.peer_id);
+                    break;
+                }
+            }
+        }
+        self.close_session(rep.peer_id, session).await;
+        out
+    }
+}
+
+/// Drop every history row at or after `pos`.
+fn truncate_history(h: &mut Vec<(u32, Tensor)>, pos: u32) {
+    h.retain(|(p, _)| *p < pos);
+    if let Some((p, t)) = h.last_mut()
+        && *p + t.n_tokens() > pos
+    {
+        let keep = pos - *p;
+        let row = t.data().len() / t.n_tokens() as usize;
+        if let Ok(cut) = Tensor::new(
+            t.dtype(),
+            keep,
+            t.n_embd(),
+            t.data()[..row * keep as usize].to_vec(),
+        ) {
+            *t = cut;
+        }
+    }
+}
+
+/// What an audit decided, when it decided anything.
+enum AuditOutcome {
+    /// The primary was wrong; use this output (the auditor took over).
+    Replace(Tensor),
+    /// Unresolved mismatch: both sides were excluded; redo the step.
+    Redo,
+}
+
+/// Layers of a route, for display.
+pub fn describe_route(route: &[(String, u32, u32)]) -> String {
+    route
+        .iter()
+        .map(|(p, a, b)| {
+            let short: String = p
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("…{short}[{a}..{b})")
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+#[allow(dead_code)]
+fn _assert_layer_range(_: LayerRange) {}
+
+#[cfg(test)]
+mod tests;

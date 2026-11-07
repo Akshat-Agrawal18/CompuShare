@@ -1,0 +1,59 @@
+[package]
+name = "cs-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: excluded from the main workspace (nightly + cargo-fuzz).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cs-proto = { path = ".." }
+cs-identity = { path = "../../cs-identity" }
+futures = { version = "0.3", features = ["executor"] }
+
+[[bin]]
+name = "announce"
+path = "fuzz_targets/announce.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forward"
+path = "fuzz_targets/forward.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk"
+path = "fuzz_targets/chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity"
+path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false

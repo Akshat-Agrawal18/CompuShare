@@ -1,0 +1,27 @@
+[package]
+name = "cs-net"
+description = "CompuShare v2 networking: libp2p swarm, protocols, membership gating and provider discovery."
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+# libp2p 0.57 needs Rust 1.88.
+rust-version = "1.88"
+
+[dependencies]
+cs-proto.workspace = true
+cs-identity.workspace = true
+libp2p.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
