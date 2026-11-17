@@ -565,6 +565,12 @@ async fn chat(
                         sum.bytes_sent / 1024,
                         sum.bytes_received / 1024
                     );
+                    if sum.relayed_steps > 0 || sum.relay_fallbacks > 0 {
+                        eprintln!(
+                            "[direct forwarding: {} steps provider to provider, {} fell back to hop by hop]",
+                            sum.relayed_steps, sum.relay_fallbacks
+                        );
+                    }
                     if sum.draft_proposed > 0 {
                         eprintln!(
                             "[speculative: {} of {} draft tokens accepted ({:.0}%)]",

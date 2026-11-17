@@ -23,6 +23,10 @@
 //! turn, so a peer with many sessions cannot crowd others out; per-peer row
 //! budgets are charged before a step is queued, exactly as without
 //! batching.
+//!
+//! Steps may also arrive over `/compushare/2/relay`, with their input handed
+//! over by the previous provider of the route and their output handed on to
+//! the next one; see [`relay`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -46,6 +50,10 @@ use tokio::sync::{Mutex, Notify, oneshot};
 use crate::chunks::ChunkServer;
 use crate::engine::{BatchStep, BlockEngine, EngineFailure};
 use crate::random_bytes;
+
+pub mod relay;
+use cs_proto::relay::{RelayRequest, RelayResponse};
+pub use relay::RelayLink;
 
 /// Provider limits.
 #[derive(Debug, Clone)]
@@ -83,6 +91,12 @@ pub struct ProviderConfig {
     /// Most token rows in one engine batch (a single larger step still runs,
     /// alone).
     pub batch_max_rows: u32,
+    /// How long a relayed step waits for the previous provider's output.
+    pub relay_wait: Duration,
+    /// How long a hand-off that arrived before its step waits for it.
+    pub relay_pass_wait: Duration,
+    /// How long handing an output to the next provider may take.
+    pub relay_pass_timeout: Duration,
 }
 
 /// Default for [`ProviderConfig::max_rows_per_forward`].
@@ -116,6 +130,9 @@ impl ProviderConfig {
             peer_rows_burst: f64::from(n_ctx_max.max(1)) * 2.0,
             batch_window: DEFAULT_BATCH_WINDOW,
             batch_max_rows: DEFAULT_BATCH_MAX_ROWS,
+            relay_wait: Duration::from_secs(300),
+            relay_pass_wait: Duration::from_secs(15),
+            relay_pass_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -154,6 +171,12 @@ pub struct ProviderMetrics {
     pub forward_batches: AtomicU64,
     /// Steps that ran in such batches.
     pub batched_steps: AtomicU64,
+    /// Steps that arrived over `/compushare/2/relay`.
+    pub relay_steps: AtomicU64,
+    /// Outputs handed to the next provider.
+    pub relay_handoffs: AtomicU64,
+    /// Hand-offs to the next provider that failed.
+    pub relay_handoff_failures: AtomicU64,
 }
 
 /// A point-in-time copy of [`ProviderMetrics`].
@@ -183,6 +206,12 @@ pub struct MetricsSnapshot {
     pub forward_batches: u64,
     /// See [`ProviderMetrics`].
     pub batched_steps: u64,
+    /// See [`ProviderMetrics`].
+    pub relay_steps: u64,
+    /// See [`ProviderMetrics`].
+    pub relay_handoffs: u64,
+    /// See [`ProviderMetrics`].
+    pub relay_handoff_failures: u64,
 }
 
 impl ProviderMetrics {
@@ -202,6 +231,9 @@ impl ProviderMetrics {
             chunks_served: g(&self.chunks_served),
             forward_batches: g(&self.forward_batches),
             batched_steps: g(&self.batched_steps),
+            relay_steps: g(&self.relay_steps),
+            relay_handoffs: g(&self.relay_handoffs),
+            relay_handoff_failures: g(&self.relay_handoff_failures),
         }
     }
 }
@@ -238,8 +270,8 @@ impl Sessions {
     }
 }
 
-/// Serves `/compushare/2/session`, `/compushare/2/forward` and
-/// `/compushare/2/chunk`.
+/// Serves `/compushare/2/session`, `/compushare/2/forward`,
+/// `/compushare/2/relay` and `/compushare/2/chunk`.
 pub struct ProviderService {
     cfg: ProviderConfig,
     engine: Arc<dyn BlockEngine>,
@@ -258,6 +290,13 @@ pub struct ProviderService {
     /// Peers whose connections closed, with the time; their sessions not
     /// used since are dropped.
     gone: std::sync::Mutex<HashMap<PeerId, Instant>>,
+    /// Relayed steps and hand-offs waiting for each other.
+    rendezvous: std::sync::Mutex<relay::Rendezvous>,
+    /// How hand-offs reach other providers (none: relayed steps still run,
+    /// but every hand-off fails).
+    relay_link: std::sync::RwLock<Option<Arc<dyn RelayLink>>>,
+    /// Woken whenever a step of any session finished.
+    step_done: Notify,
 }
 
 /// Most peers with a row bucket; beyond this the oldest buckets are dropped
@@ -320,6 +359,9 @@ impl ProviderService {
             chunks,
             rows: std::sync::Mutex::new(HashMap::new()),
             gone: std::sync::Mutex::new(HashMap::new()),
+            rendezvous: std::sync::Mutex::new(relay::Rendezvous::default()),
+            relay_link: std::sync::RwLock::new(None),
+            step_done: Notify::new(),
         })
     }
 
@@ -567,6 +609,13 @@ impl ProviderService {
     }
 
     async fn forward_step(&self, peer: &PeerInfo, req: ForwardRequest) -> ForwardResponse {
+        let r = self.forward_step_inner(peer, req).await;
+        // Relayed steps waiting their turn look again.
+        self.step_done.notify_waiters();
+        r
+    }
+
+    async fn forward_step_inner(&self, peer: &PeerInfo, req: ForwardRequest) -> ForwardResponse {
         let reject = |e: ErrorMsg| {
             inc(&self.metrics.forwards_rejected);
             ForwardResponse::Error(e)
@@ -1062,6 +1111,10 @@ impl InboundHandler for ProviderService {
         self.forward_step(&peer, req).await
     }
 
+    async fn relay(&self, peer: PeerInfo, req: RelayRequest) -> RelayResponse {
+        ProviderService::relay(self, &peer, req).await
+    }
+
     async fn chunk(&self, _peer: PeerInfo, req: ChunkRequest) -> ChunkResponse {
         match &self.chunks {
             Some(c) => {
@@ -1095,6 +1148,13 @@ impl InboundHandler for HandlerSlot {
         match self.get() {
             Some(p) => InboundHandler::forward(&*p, peer, req).await,
             None => ForwardResponse::Error(err(ErrorCode::NotFound, "not serving yet")),
+        }
+    }
+
+    async fn relay(&self, peer: PeerInfo, req: RelayRequest) -> RelayResponse {
+        match self.get() {
+            Some(p) => InboundHandler::relay(&*p, peer, req).await,
+            None => RelayResponse::Error(err(ErrorCode::NotFound, "not serving yet")),
         }
     }
 
@@ -1163,6 +1223,8 @@ mod tests {
     use super::*;
     use crate::engine::BlockShape;
     use cs_proto::Tensor;
+
+    mod relay;
 
     /// Adds 1.0 per block; tracks sessions like the real engine.
     #[derive(Default)]

@@ -20,10 +20,22 @@ break compatibility.
   trying to load the whole model.
 - **Pipelined prefill.** With several providers, prompt chunks overlap
   across hops (`[consumer] pipelined_prefill`, on by default).
+- **Direct forwarding.** Providers hand hidden states straight to the next
+  provider of the route over the new `/compushare/2/relay` protocol, so a
+  token costs one trip around the chain instead of a round trip per hop,
+  and a prompt is uploaded once instead of once per provider. Every
+  provider still answers the consumer, so audits and failover are
+  unchanged, and any relay problem falls back to the old path.
+  `[consumer] direct_forwarding`, on by default, also on the public
+  network. New error code `RELAY` (12).
 - `compushare chat --verbose` prints time to first token, tokens per
   second and bytes of hidden states transferred.
 
 ### Changed
+
+- **Providers learn their neighbours on a route** when direct forwarding is
+  on: the peer before and the peer after them. The public-network warning
+  says so.
 
 - **Hidden states travel as f16 by default**, half the bytes. A generation
   falls back to f32 by itself when a value does not fit. f16 rounds, so

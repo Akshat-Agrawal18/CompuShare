@@ -97,4 +97,5 @@ about 3.5 tokens/s against 11.6 for one, and the first token of a
 2,000-token prompt takes 29 s, of which most is upload. Letting providers
 forward hidden states to each other would upload the prompt once and
 remove about half of the round-trip time. It changes who learns the route
-and how audits work, so it is a separate decision.
+and how audits work, so it is a separate decision:
+[0005](0005-direct-forwarding.md).

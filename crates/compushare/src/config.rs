@@ -215,6 +215,11 @@ pub struct ConsumerSection {
     pub wire_dtype: String,
     /// Overlap prompt chunks across providers when a route has several.
     pub pipelined_prefill: bool,
+    /// Let providers hand each step straight to the next provider of the
+    /// route (each still sends its result back, for audits and failover).
+    /// Faster on any route of two or more providers; providers then learn
+    /// which peer comes after them.
+    pub direct_forwarding: bool,
 }
 
 impl Default for ConsumerSection {
@@ -228,6 +233,7 @@ impl Default for ConsumerSection {
             draft_tokens: 4,
             wire_dtype: "f16".into(),
             pipelined_prefill: true,
+            direct_forwarding: true,
         }
     }
 }

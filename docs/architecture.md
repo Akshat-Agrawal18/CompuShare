@@ -64,19 +64,27 @@ it.
    that the tensor's type, width and position fit the session. It then hands
    the tensor to its `cs-engine`, which runs layers 0 to 15, appends to the
    KV cache and returns the new hidden state.
-4. **Provider B.** The consumer checks that A's answer echoes the step and
-   has the same shape, then sends it to B the same way. Providers do not talk
-   to each other: every hop is a round trip between the consumer and one
-   provider.
+4. **Provider B.** With direct forwarding (the default), the consumer sent
+   B its step at the same time as A's, naming A as the only peer B's input
+   may come from, and A's step named B as where to hand its output. A hands
+   the hidden state straight to B and answers the consumer with it too. B
+   runs layers 16 to 31 and answers. The consumer checks that each answer
+   echoes the step and has the same shape, and books both hops exactly as
+   if it had sent each one itself (history for failover, audits). With
+   `[consumer] direct_forwarding = false`, or when anything goes wrong with
+   a hand-off, the consumer sends A's output to B itself: every hop is then
+   a round trip between the consumer and one provider.
 5. **Logits and sampling.** B's output goes into the consumer's head engine,
    which applies the final norm and output projection. The consumer samples
    the next token locally (temperature, top-k, top-p, min-p, repetition
    penalty), turns it into text and streams it to you.
 
 The prompt itself goes through the same steps once, as a tensor with one row
-per prompt token (prefill). Tensors on the wire are capped at 64 MiB per
-request. Over the internet, speed is bounded by the round trips through the
-chain; a swarm on one local network is much faster.
+per prompt token (prefill), streamed down the route in chunks so that the
+hops work on different chunks at once and the prompt is uploaded only once.
+Tensors on the wire are capped at 64 MiB per request. Over the internet a
+token costs one trip around the chain (consumer, A, B, consumer) rather than
+a round trip per hop; a swarm on one local network is much faster still.
 
 A hop does not have to use everything a provider serves. A session may
 cover any contiguous part of the provider's range, and the engine then
@@ -115,7 +123,12 @@ See [0003](decisions/0003-throughput-batching-speculative.md) and
 - **Prefill is pipelined.** With several hops the prompt is cut into
   chunks, and while hop 2 runs chunk 1, hop 1 already runs chunk 2. A
   chain then takes about as long as its slowest hop, not the sum of its
-  hops, as long as the consumer's upload link keeps up.
+  hops. With direct forwarding the chunks also travel provider to
+  provider, so the consumer uploads the prompt once whatever the number
+  of hops.
+- **Providers forward to each other.** See
+  [0005](decisions/0005-direct-forwarding.md). A token costs one trip
+  around the chain instead of a round trip per hop.
 - **Sessions open on all hops at once.**
 
 - **Providers batch.** Steps from concurrent sessions are queued and sent to
@@ -229,6 +242,12 @@ if that was the primary the auditor takes over. With no third provider
 both are excluded for this run only and get an in-memory strike. A peer is
 distrusted for good after 3 confirmed losses. This is sampled detection, not a proof that any single
 answer is correct, and it needs two providers for the same range.
+
+**Direct forwarding.** Providers hand hidden states to each other only for
+steps the session's owner sent, and only to the peer it named; a hand-off
+never starts work by itself. Each provider therefore learns the peer before
+and after it on the route. Every hop still answers the consumer, so audits
+and failover work as before.
 
 **Public network.** `cs-net` also has a public mode with no membership:
 anyone may connect and serve. In that mode a provider can read your prompts

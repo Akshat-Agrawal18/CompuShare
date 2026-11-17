@@ -420,6 +420,9 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
         ProviderService::new(pcfg, Arc::new(blocks), Some(chunks))
             .map_err(|e| anyhow::anyhow!(e))?,
     );
+    // Hand-offs to the next provider of a route go over this node's own
+    // network connection.
+    svc.set_relay_link(Arc::new(net.clone()));
     slot.set(svc.clone());
     let key = swarm::node_key(paths)?;
     tokio::spawn(run_evictor(svc.clone()));
@@ -536,6 +539,7 @@ pub async fn consumer(
         other => bail!("[consumer] wire_dtype must be \"f16\" or \"f32\", not {other:?}"),
     };
     pc.pipelined_prefill = cfg.consumer.pipelined_prefill;
+    pc.direct_forwarding = cfg.consumer.direct_forwarding;
     let transport: Arc<dyn Transport> = Arc::new(net.clone());
     let head: Arc<dyn HeadEngine> = Arc::new(head);
     let mut pipeline = Pipeline::new(head.clone(), transport, stats.clone(), pc);

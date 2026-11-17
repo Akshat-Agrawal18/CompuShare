@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use cs_proto::announce::ProviderRecord;
+use cs_proto::relay::{Handoff, RelayInput};
 use cs_proto::{Backend, ErrorMsg, PeerKey, SwarmId};
 
 use super::*;
@@ -75,6 +76,8 @@ enum Behave {
     /// in the session's cache is odd: the output depends on the whole
     /// cache, so stale (not rolled back) rows change the tokens.
     Context,
+    /// [`Behave::Context`] until it dies like [`Behave::DieAfter`].
+    ContextDieAfter(u32),
 }
 
 struct Prov {
@@ -91,18 +94,41 @@ struct Prov {
     link: Option<Arc<Link>>,
     /// First element of every cached row, per session.
     kv: Mutex<HashMap<SessionId, Vec<f32>>>,
+    /// Does not speak `/compushare/2/relay`.
+    no_relay: bool,
+    /// Hand-offs from this provider fail.
+    drop_handoffs: bool,
+    /// This provider's node key.
+    key: PeerKey,
+}
+
+/// A relayed step waiting for its input, or an input waiting for its step.
+enum FakeSlot {
+    Waiting(
+        PeerKey,
+        tokio::sync::oneshot::Sender<(Tensor, tokio::time::Instant)>,
+    ),
+    Early(PeerKey, Tensor, tokio::time::Instant),
 }
 
 struct FakeNet {
     provs: HashMap<PeerId, Prov>,
+    by_key: HashMap<PeerKey, PeerId>,
+    slots: Mutex<HashMap<(PeerId, SessionId, u64), FakeSlot>>,
+    /// Relayed steps queued behind the session's earlier steps.
+    queued: Mutex<std::collections::HashSet<(PeerId, SessionId, u64)>>,
+    relayed: AtomicU32,
 }
 
 impl FakeNet {
     fn new(spec: &[(u32, u32, Behave)]) -> (Arc<Self>, Vec<PeerId>) {
         let mut provs = HashMap::new();
         let mut ids = Vec::new();
-        for (a, b, behave) in spec {
+        let mut by_key = HashMap::new();
+        for (n, (a, b, behave)) in spec.iter().enumerate() {
             let p = PeerId::random();
+            let key = PeerKey([n as u8 + 1; 32]);
+            by_key.insert(key, p);
             ids.push(p);
             provs.insert(
                 p,
@@ -115,10 +141,139 @@ impl FakeNet {
                     delay: Duration::ZERO,
                     f16_limit: 65504.0,
                     link: None,
+                    no_relay: false,
+                    drop_handoffs: false,
+                    key,
                 },
             );
         }
-        (Arc::new(Self { provs }), ids)
+        (
+            Arc::new(Self {
+                provs,
+                by_key,
+                slots: Mutex::new(HashMap::new()),
+                queued: Mutex::new(Default::default()),
+                relayed: AtomicU32::new(0),
+            }),
+            ids,
+        )
+    }
+
+    /// Change providers before the network is shared.
+    fn tweak(net: Arc<Self>, f: impl Fn(&PeerId, &mut Prov)) -> Arc<Self> {
+        let mut net = Arc::try_unwrap(net).unwrap_or_else(|_| panic!("unshared"));
+        for (id, p) in net.provs.iter_mut() {
+            f(id, p);
+        }
+        Arc::new(net)
+    }
+
+    /// Hand `t` to provider `to`'s step, as a `Pass` would; it arrives
+    /// at `at`.
+    fn deliver(
+        &self,
+        to: PeerId,
+        from: PeerKey,
+        session: SessionId,
+        step: u64,
+        t: Tensor,
+        at: tokio::time::Instant,
+    ) {
+        let mut slots = self.slots.lock().unwrap();
+        match slots.remove(&(to, session, step)) {
+            Some(FakeSlot::Waiting(up, tx)) if up == from => {
+                let _ = tx.send((t, at));
+            }
+            Some(other) => {
+                slots.insert((to, session, step), other);
+            }
+            None => {
+                slots.insert((to, session, step), FakeSlot::Early(from, t, at));
+            }
+        }
+    }
+
+    /// The input of a relayed step on `peer`, from `up`.
+    async fn input_from(
+        &self,
+        peer: PeerId,
+        up: PeerKey,
+        session: SessionId,
+        step: u64,
+    ) -> Option<Tensor> {
+        let rx = {
+            let mut slots = self.slots.lock().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            match slots.remove(&(peer, session, step)) {
+                Some(FakeSlot::Early(from, t, at)) if from == up => {
+                    let _ = tx.send((t, at));
+                }
+                _ => {
+                    slots.insert((peer, session, step), FakeSlot::Waiting(up, tx));
+                }
+            }
+            rx
+        };
+        let (t, at) = tokio::time::timeout(Duration::from_secs(300), rx)
+            .await
+            .ok()?
+            .ok()?;
+        tokio::time::sleep_until(at).await;
+        Some(t)
+    }
+
+    /// Wait until `step` is the session's next one. False when withdrawn.
+    async fn await_turn(&self, peer: PeerId, session: SessionId, step: u64) -> bool {
+        let key = (peer, session, step);
+        self.queued.lock().unwrap().insert(key);
+        loop {
+            let next = self.provs[&peer]
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&session)
+                .map(|(s, _, _)| *s);
+            if !self.queued.lock().unwrap().contains(&key) {
+                return false;
+            }
+            if next.is_none_or(|n| n >= step) {
+                // Wrong steps are the engine's to refuse.
+                self.queued.lock().unwrap().remove(&key);
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Run one step on a provider. `carry`: model the consumer's link both
+    /// ways (a relayed step models its own legs).
+    async fn serve(
+        &self,
+        peer: PeerId,
+        req: ForwardRequest,
+        carry: bool,
+    ) -> Result<ForwardResponse, NetError> {
+        let p = &self.provs[&peer];
+        let n = p.calls.fetch_add(1, Ordering::SeqCst);
+        if let Behave::DieAfter(k) | Behave::ContextDieAfter(k) = p.behave
+            && n >= k
+        {
+            return Err(NetError::Timeout(peer));
+        }
+        if !p.delay.is_zero() {
+            tokio::time::sleep(p.delay).await;
+        }
+        if let Some(l) = &p.link {
+            if carry {
+                l.up(&req.tensor).await;
+            }
+            l.work(&req.tensor).await;
+        }
+        let r = self.compute(peer, &req);
+        if carry && let (Some(l), Ok(ForwardResponse::Ok { tensor, .. })) = (&p.link, &r) {
+            l.down(tensor).await;
+        }
+        r
     }
 
     /// The same, with every provider answering after `delay`.
@@ -140,7 +295,7 @@ impl Transport for FakeNet {
             .map(|(p, v)| RecordInfo {
                 record: ProviderRecord {
                     swarm_id: SwarmId([0; 32]),
-                    peer: PeerKey([0; 32]),
+                    peer: v.key,
                     manifest_id: manifest,
                     layers: v.layers,
                     backend: Backend::Cpu,
@@ -187,19 +342,113 @@ impl Transport for FakeNet {
         peer: PeerId,
         req: ForwardRequest,
     ) -> Result<ForwardResponse, NetError> {
+        self.serve(peer, req, true).await
+    }
+
+    async fn relay(&self, peer: PeerId, req: RelayRequest) -> Result<RelayResponse, NetError> {
         let p = &self.provs[&peer];
-        let n = p.calls.fetch_add(1, Ordering::SeqCst);
-        if let Behave::DieAfter(k) = p.behave
-            && n >= k
-        {
-            return Err(NetError::Timeout(peer));
+        if p.no_relay {
+            return Err(NetError::Request {
+                peer,
+                reason: "protocol not supported".into(),
+            });
         }
-        if !p.delay.is_zero() {
-            tokio::time::sleep(p.delay).await;
+        let (session_id, step, pos, input, next) = match req {
+            RelayRequest::Step {
+                session_id,
+                step,
+                pos,
+                input,
+                next,
+            } => (session_id, step, pos, input, next),
+            RelayRequest::Cancel { session_id, step } => {
+                let mut slots = self.slots.lock().unwrap();
+                let withdrawn = matches!(
+                    slots.get(&(peer, session_id, step)),
+                    Some(FakeSlot::Waiting(..))
+                );
+                if withdrawn {
+                    slots.remove(&(peer, session_id, step));
+                }
+                let withdrawn = withdrawn
+                    || self
+                        .queued
+                        .lock()
+                        .unwrap()
+                        .remove(&(peer, session_id, step));
+                return Ok(RelayResponse::Cancelled { withdrawn });
+            }
+            RelayRequest::Pass { .. } => unreachable!("consumers never pass"),
+        };
+        let tensor = match input {
+            RelayInput::Tensor(t) => {
+                if let Some(l) = &p.link {
+                    l.up(&t).await;
+                }
+                t
+            }
+            RelayInput::Upstream { peer: up, n_tokens } => {
+                match self.input_from(peer, up, session_id, step).await {
+                    Some(t) if t.n_tokens() == n_tokens => t,
+                    _ => {
+                        return Ok(RelayResponse::Error(ErrorMsg::new(
+                            ErrorCode::Relay,
+                            "input did not arrive",
+                        )));
+                    }
+                }
+            }
+        };
+        // Like a provider: a step sent ahead waits for the session's earlier
+        // ones, and may be withdrawn while it waits.
+        if !self.await_turn(peer, session_id, step).await {
+            return Ok(RelayResponse::Error(ErrorMsg::new(
+                ErrorCode::Relay,
+                "withdrawn",
+            )));
         }
+        let fr = ForwardRequest {
+            session_id,
+            step,
+            pos,
+            tensor,
+        };
+        let out = match self.serve(peer, fr, false).await? {
+            ForwardResponse::Ok { tensor, .. } => tensor,
+            ForwardResponse::Error(e) => return Ok(RelayResponse::Error(e)),
+        };
+        self.relayed.fetch_add(1, Ordering::SeqCst);
+        let handoff = match next {
+            None => Handoff::None,
+            Some(nh) => {
+                // On its way while this step answers.
+                let at = p
+                    .link
+                    .as_ref()
+                    .map_or_else(tokio::time::Instant::now, |l| l.pass_arrival(&out));
+                if !p.drop_handoffs
+                    && let Some(to) = self.by_key.get(&nh.peer)
+                {
+                    self.deliver(*to, p.key, nh.session_id, nh.step, out.clone(), at);
+                }
+                Handoff::Started
+            }
+        };
         if let Some(l) = &p.link {
-            l.carry(&req.tensor).await;
+            l.down(&out).await;
         }
+        Ok(RelayResponse::Output {
+            step,
+            tensor: out,
+            handoff,
+        })
+    }
+}
+
+impl FakeNet {
+    /// The provider's computation itself (no delays).
+    fn compute(&self, peer: PeerId, req: &ForwardRequest) -> Result<ForwardResponse, NetError> {
+        let p = &self.provs[&peer];
         let mut s = p.sessions.lock().unwrap();
         let Some((step, len, layers)) = s.get_mut(&req.session_id) else {
             return Ok(ForwardResponse::Error(ErrorMsg::new(
@@ -218,7 +467,7 @@ impl Transport for FakeNet {
         kv.truncate(req.pos as usize);
         let mut v = Vec::with_capacity(input.len());
         for row in input.chunks(N_EMBD as usize) {
-            let c = if p.behave == Behave::Context {
+            let c = if matches!(p.behave, Behave::Context | Behave::ContextDieAfter(_)) {
                 (kv.iter().sum::<f32>() as i64 % 2) as f32
             } else {
                 0.0
@@ -440,7 +689,7 @@ async fn pipelined_prefill_matches_sequential_and_overlaps_hops() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipelined_prefill_survives_failures_and_audits() {
     let prompt: Vec<i32> = (0..40).map(|i| 5 + (i * 3) % 7).collect();
     let mk = |spec: &[(u32, u32, Behave)], audit: f64, pipelined: bool| {
@@ -466,17 +715,17 @@ async fn pipelined_prefill_survives_failures_and_audits() {
     for spec in [
         vec![
             (0, 4, Behave::Context),
-            (4, 8, Behave::DieAfter(3)),
+            (4, 8, Behave::ContextDieAfter(3)),
             (4, 8, Behave::Context),
         ],
         vec![
-            (0, 4, Behave::DieAfter(2)),
+            (0, 4, Behave::ContextDieAfter(2)),
             (4, 8, Behave::Context),
             (0, 8, Behave::Context),
         ],
         vec![
             (0, 4, Behave::Context),
-            (4, 8, Behave::DieAfter(1)),
+            (4, 8, Behave::ContextDieAfter(1)),
             (0, 6, Behave::Context),
             (6, 8, Behave::Context),
         ],
@@ -484,7 +733,7 @@ async fn pipelined_prefill_survives_failures_and_audits() {
         let (p, stats, ids) = mk(&spec, 0.0, true);
         // Prefer the route through the provider that will die.
         for (i, (_, _, b)) in spec.iter().enumerate() {
-            let ms = if matches!(b, Behave::DieAfter(_)) || i == 0 || i == 1 {
+            let ms = if matches!(b, Behave::ContextDieAfter(_)) || i == 0 || i == 1 {
                 10.0
             } else {
                 5000.0
@@ -537,9 +786,12 @@ async fn hidden_states_travel_as_f16_and_fall_back_to_f32() {
     let (out, s) = run_gen(&p, vec![10], &params(4)).await;
     assert_eq!(out, "<18><26><34><42>");
     assert_eq!(s.wire_dtype, "f16");
-    // 4 steps, 2 hops, one row of 4 elements, 2 bytes each.
-    assert_eq!(s.bytes_sent, 4 * 2 * 4 * 2);
-    assert_eq!(s.bytes_received, s.bytes_sent);
+    // 4 steps of one row of 4 elements, 2 bytes each. Each step is
+    // uploaded once (the first provider hands it to the second) and both
+    // hops report their output.
+    assert_eq!(s.bytes_sent, 4 * 4 * 2);
+    assert_eq!(s.bytes_received, 4 * 2 * 4 * 2);
+    assert_eq!(s.relayed_steps, 4);
 
     // Asked for f32: twice the bytes, same text.
     let (net, _) = FakeNet::new(&[(0, 4, Behave::Honest), (4, 8, Behave::Honest)]);
@@ -548,7 +800,7 @@ async fn hidden_states_travel_as_f16_and_fall_back_to_f32() {
     let (out, s) = run_gen(&p, vec![10], &params(4)).await;
     assert_eq!(out, "<18><26><34><42>");
     assert_eq!(s.wire_dtype, "f32");
-    assert_eq!(s.bytes_sent, 4 * 2 * 4 * 4);
+    assert_eq!(s.bytes_sent, 4 * 4 * 4);
 
     // A provider whose result does not fit in f16 says so; the run moves
     // to f32, replays, and nobody is blamed.
@@ -565,6 +817,81 @@ async fn hidden_states_travel_as_f16_and_fall_back_to_f32() {
     for id in &ids {
         assert_eq!(stats.get(id).failures, 0);
     }
+}
+
+/// The prompt and route the direct-forwarding tests share; the answer is
+/// the same whichever way the steps travel.
+fn relay_case(f: impl Fn(usize, &mut Prov)) -> (Pipeline, Arc<LocalStats>, Arc<FakeNet>) {
+    let spec = [
+        (0, 3, Behave::Context),
+        (3, 6, Behave::Context),
+        (6, 8, Behave::Context),
+    ];
+    let (net, ids) = FakeNet::new(&spec);
+    let net = FakeNet::tweak(net, |id, p| {
+        let i = ids.iter().position(|x| x == id).unwrap();
+        f(i, p);
+    });
+    let stats = Arc::new(LocalStats::in_memory());
+    let mut cfg = PipelineConfig::new(ManifestId([1; 32]));
+    cfg.prefill_chunk = 4;
+    cfg.pipeline_min_chunk = 4;
+    (
+        Pipeline::new(Arc::new(FakeHead), net.clone(), stats.clone(), cfg),
+        stats,
+        net,
+    )
+}
+
+fn relay_prompt() -> Vec<i32> {
+    (0..30).map(|i| 3 + (i * 5) % 11).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_forwarding_gives_the_same_text() {
+    let (mut p, _, _) = relay_case(|_, _| {});
+    p.cfg.direct_forwarding = false;
+    let (want, s) = run_gen(&p, relay_prompt(), &params(6)).await;
+    assert_eq!(s.relayed_steps, 0);
+    let (p, _, net) = relay_case(|_, _| {});
+    let (out, s) = run_gen(&p, relay_prompt(), &params(6)).await;
+    assert_eq!(out, want);
+    assert_eq!(s.relay_fallbacks, 0);
+    assert_eq!(s.failovers, 0);
+    // Every prompt chunk and every token went provider to provider.
+    assert!(s.relayed_steps >= 8, "{}", s.relayed_steps);
+    assert_eq!(net.relayed.load(Ordering::SeqCst), 3 * s.relayed_steps);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_hand_offs_fall_back_to_hop_by_hop() {
+    let (mut p, _, _) = relay_case(|_, _| {});
+    p.cfg.direct_forwarding = false;
+    let (want, _) = run_gen(&p, relay_prompt(), &params(6)).await;
+    // The middle provider's hand-offs never arrive: the consumer notices,
+    // withdraws the waiting step and carries on itself. Nobody is blamed.
+    let (p, stats, net) = relay_case(|i, v| v.drop_handoffs = i == 1);
+    let (out, s) = run_gen(&p, relay_prompt(), &params(6)).await;
+    assert_eq!(out, want);
+    assert!(s.relay_fallbacks >= 1);
+    assert_eq!(s.failovers, 0);
+    for id in net.provs.keys() {
+        assert_eq!(stats.get(id).failures, 0);
+    }
+    // After the strikes the rest of the run goes hop by hop.
+    assert!(s.relayed_steps <= 2, "{}", s.relayed_steps);
+}
+
+#[tokio::test(start_paused = true)]
+async fn providers_without_relay_are_used_hop_by_hop() {
+    let (mut p, _, _) = relay_case(|_, _| {});
+    p.cfg.direct_forwarding = false;
+    let (want, _) = run_gen(&p, relay_prompt(), &params(6)).await;
+    let (p, _, _) = relay_case(|i, v| v.no_relay = i == 2);
+    let (out, s) = run_gen(&p, relay_prompt(), &params(6)).await;
+    assert_eq!(out, want);
+    assert_eq!(s.relayed_steps, 0);
+    assert!(s.relay_fallbacks >= 1 && s.relay_fallbacks <= relayed::MAX_RELAY_STRIKES);
 }
 
 #[tokio::test]
@@ -934,6 +1261,10 @@ struct Link {
     /// Layers this provider runs.
     layers: u32,
     busy_until: tokio::sync::Mutex<tokio::time::Instant>,
+    /// This provider's own upload (hand-offs to the next provider), bits
+    /// per second, and when it is free.
+    up_bps: f64,
+    up_free: Mutex<tokio::time::Instant>,
 }
 
 struct Home {
@@ -962,19 +1293,47 @@ async fn occupy(free_at: &tokio::sync::Mutex<tokio::time::Instant>, d: Duration)
 }
 
 impl Link {
-    async fn carry(&self, t: &Tensor) {
+    fn bytes(&self, t: &Tensor) -> f64 {
+        f64::from(t.n_tokens()) * f64::from(self.home.n_embd) * t.dtype().size() as f64
+    }
+
+    /// Consumer to provider.
+    async fn up(&self, t: &Tensor) {
         let h = &self.home;
-        let bytes = f64::from(t.n_tokens()) * f64::from(h.n_embd) * t.dtype().size() as f64;
-        occupy(&h.up_free, Duration::from_secs_f64(bytes * 8.0 / h.up_bps)).await;
+        occupy(
+            &h.up_free,
+            Duration::from_secs_f64(self.bytes(t) * 8.0 / h.up_bps),
+        )
+        .await;
         tokio::time::sleep(self.rtt / 2).await;
+    }
+
+    /// The provider computes.
+    async fn work(&self, t: &Tensor) {
+        let h = &self.home;
         let work = (h.layer_base + h.layer_row * t.n_tokens()) * self.layers;
         occupy(&self.busy_until, work).await;
+    }
+
+    /// Provider to consumer.
+    async fn down(&self, t: &Tensor) {
+        let h = &self.home;
         tokio::time::sleep(self.rtt / 2).await;
         occupy(
             &h.down_free,
-            Duration::from_secs_f64(bytes * 8.0 / h.down_bps),
+            Duration::from_secs_f64(self.bytes(t) * 8.0 / h.down_bps),
         )
         .await;
+    }
+
+    /// When `t`, sent now from this provider to the next one (as far away
+    /// as the consumer), arrives.
+    fn pass_arrival(&self, t: &Tensor) -> tokio::time::Instant {
+        let d = Duration::from_secs_f64(self.bytes(t) * 8.0 / self.up_bps);
+        let mut f = self.up_free.lock().unwrap();
+        let start = (*f).max(tokio::time::Instant::now());
+        *f = start + d;
+        *f + self.rtt / 2
     }
 }
 
@@ -1008,12 +1367,22 @@ impl HeadEngine for LongHead {
 
 /// One simulated generation: seconds to the first token, tokens per
 /// second after it, and MiB of hidden states uploaded.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// f32, one chunk through one hop at a time, every hop a round trip.
+    Before,
+    /// f16 and the pipelined prefill, every hop a round trip.
+    Pipelined,
+    /// The same with direct forwarding between providers.
+    Direct,
+}
+
 async fn simulate(
     hops: u32,
     up_bps: f64,
     prompt: usize,
     new: u32,
-    improved: bool,
+    mode: Mode,
 ) -> (f64, f64, f64, String) {
     // A 32-layer, 4096-wide model (about 8B parameters) split evenly; the
     // fake model has 8 layers, so each stands for 4.
@@ -1039,15 +1408,19 @@ async fn simulate(
             rtt: Duration::from_millis(60),
             layers: p.layers.len() * 4,
             busy_until: tokio::sync::Mutex::new(now),
+            // Providers are home machines too.
+            up_bps,
+            up_free: Mutex::new(now),
         }));
     }
     let mut cfg = PipelineConfig::new(ManifestId([1; 32]));
     cfg.audit_rate = 0.0;
     cfg.max_context = 8192;
-    if !improved {
+    if mode == Mode::Before {
         cfg.wire_dtype = DType::F32;
         cfg.pipelined_prefill = false;
     }
+    cfg.direct_forwarding = mode == Mode::Direct;
     let p = Pipeline::new(
         Arc::new(LongHead),
         Arc::new(net),
@@ -1066,6 +1439,11 @@ async fn simulate(
     let total = t1.elapsed().as_secs_f64();
     let rate = f64::from(new - 1) / (total - first);
     // Scale the fake 4-wide rows to the modelled width.
+    if mode == Mode::Direct && hops >= 2 {
+        // Every prompt chunk and token went provider to provider.
+        assert_eq!(s.relay_fallbacks, 0);
+        assert!(s.relayed_steps > new);
+    }
     let mib = s.bytes_sent as f64 * (4096.0 / f64::from(N_EMBD)) / (1024.0 * 1024.0);
     (first, rate, mib, text)
 }
@@ -1080,32 +1458,54 @@ async fn simulate(
 /// downloads at no less than 100 Mbit/s; a provider needs 0.6 ms per layer
 /// per step plus 0.03 ms per layer per row; a 2,000-token prompt and 64 new
 /// tokens. "Before" is f32 hidden states and one chunk through one hop at
-/// a time; "after" is f16 and the pipelined prefill.
+/// a time; "pipelined" is f16 and the overlapped prefill with the consumer
+/// in the middle of every hop; "direct" is f16 with providers handing each
+/// step to the next (the prompt streamed through the route once).
 #[tokio::test(start_paused = true)]
 async fn simulated_internet_swarm() {
     for up in [20e6, 500e6] {
         println!("consumer upload {} Mbit/s", up / 1e6);
         println!(
-            "providers | first token before -> after | tokens/s before -> after | upload before -> after"
+            "providers | first token: before / pipelined / direct | tokens/s: before / pipelined / direct | upload: before / pipelined / direct"
         );
         for hops in [1u32, 2, 4] {
-            let (f0, r0, m0, t0) = simulate(hops, up, 2000, 64, false).await;
-            let (f1, r1, m1, t1) = simulate(hops, up, 2000, 64, true).await;
+            let (f0, r0, m0, t0) = simulate(hops, up, 2000, 64, Mode::Before).await;
+            let (f1, r1, m1, t1) = simulate(hops, up, 2000, 64, Mode::Pipelined).await;
+            let (f2, r2, m2, t2) = simulate(hops, up, 2000, 64, Mode::Direct).await;
             println!(
-                "{hops:9} | {f0:6.2} s -> {f1:5.2} s ({:.1}x) | {r0:5.2} -> {r1:5.2} ({:.2}x) | {m0:6.1} MiB -> {m1:5.1} MiB",
-                f0 / f1,
-                r1 / r0
+                "{hops:9} | {f0:6.2} s / {f1:5.2} s / {f2:5.2} s | {r0:5.2} / {r1:5.2} / {r2:5.2} | {m0:6.1} / {m1:5.1} / {m2:5.1} MiB"
             );
-            // Same text either way.
+            // Same text every way.
             assert_eq!(t0, t1);
+            assert_eq!(t0, t2);
             // Never slower, and half the bytes.
             assert!(f1 <= f0 * 1.001, "{hops} hops: {f1} s after, {f0} s before");
             assert!(r1 >= r0 * 0.999);
             assert!(m1 <= m0 * 0.51);
+            assert!(
+                f2 <= f1 * 1.001,
+                "{hops} hops: {f2} s direct, {f1} s pipelined"
+            );
+            assert!(m2 <= m1 * 1.001);
+            // The prompt is uploaded once, however many hops.
+            assert!(
+                m2 <= m0 / f64::from(2 * hops) * 1.01,
+                "{hops} hops: {m2} MiB"
+            );
             if hops >= 2 {
                 // With several hops the prompt no longer waits for each
                 // hop in turn.
                 assert!(f1 < f0 * 0.7, "{hops} hops: {f1} s after, {f0} s before");
+                // Streaming beats overlapped round trips...
+                assert!(
+                    f2 < f1 * 0.7,
+                    "{hops} hops: {f2} s direct, {f1} s pipelined"
+                );
+                // ...and generation no longer pays a round trip per hop.
+                assert!(
+                    r2 > r1 * 1.2,
+                    "{hops} hops: {r2} tok/s direct, {r1} pipelined"
+                );
             }
         }
     }

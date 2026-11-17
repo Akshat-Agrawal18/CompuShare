@@ -23,6 +23,13 @@
 //!   chunks, and while hop 2 works on chunk 1, hop 1 already works on chunk
 //!   2. The chain then costs about as much as its slowest hop, not the sum.
 //! - **Sessions open in parallel** on every hop of a route.
+//! - **Direct forwarding.** With two or more hops a step is handed from
+//!   provider to provider (`/compushare/2/relay`) instead of coming back to
+//!   the consumer between hops: the consumer uploads each hidden state once
+//!   and the step costs about half a round trip per hop instead of a whole
+//!   one. Every provider still reports its output to the consumer, so
+//!   audits, failover and replay work as before; on any problem with a hand-off
+//!   the step continues hop by hop the old way. See [`relayed`].
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,6 +39,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cs_net::{NetError, NetHandle, PeerId, RecordInfo};
 use cs_proto::forward::{ForwardRequest, ForwardResponse, MAX_FORWARD_TENSOR_BYTES};
+use cs_proto::relay::{RelayRequest, RelayResponse};
 use cs_proto::session::{SessionRequest, SessionResponse};
 use cs_proto::tensor::MAX_N_TOKENS;
 use cs_proto::{DType, ErrorCode, LayerRange, ManifestId, SessionId, Tensor};
@@ -56,6 +64,15 @@ pub trait Transport: Send + Sync + 'static {
     /// Forward request.
     async fn forward(&self, peer: PeerId, req: ForwardRequest)
     -> Result<ForwardResponse, NetError>;
+    /// Relay request (direct forwarding). A transport without it fails, and
+    /// the pipeline goes on hop by hop.
+    async fn relay(&self, peer: PeerId, req: RelayRequest) -> Result<RelayResponse, NetError> {
+        let _ = req;
+        Err(NetError::Request {
+            peer,
+            reason: "relaying is not supported".into(),
+        })
+    }
 }
 
 #[async_trait]
@@ -76,6 +93,9 @@ impl Transport for NetHandle {
         req: ForwardRequest,
     ) -> Result<ForwardResponse, NetError> {
         NetHandle::forward(self, peer, req).await
+    }
+    async fn relay(&self, peer: PeerId, req: RelayRequest) -> Result<RelayResponse, NetError> {
+        NetHandle::relay(self, peer, req).await
     }
 }
 
@@ -103,6 +123,9 @@ pub struct PipelineConfig {
     /// Element type of hidden states on the network. `F16` halves the
     /// bytes; a run falls back to `F32` if a value does not fit.
     pub wire_dtype: DType,
+    /// Let providers hand each step straight to the next provider (see
+    /// [`relayed`]). Off: every hop is a round trip from the consumer.
+    pub direct_forwarding: bool,
     /// Hard cap on context.
     pub max_context: u32,
 }
@@ -122,6 +145,7 @@ impl PipelineConfig {
             pipelined_prefill: true,
             pipeline_min_chunk: 32,
             wire_dtype: DType::F16,
+            direct_forwarding: true,
             max_context: 8192,
         }
     }
@@ -201,6 +225,10 @@ pub struct GenSummary {
     pub prefill_ms: f64,
     /// Time spent generating after the first token, ms.
     pub decode_ms: f64,
+    /// Steps that went through the whole route by direct forwarding.
+    pub relayed_steps: u32,
+    /// Steps that started relayed and finished hop by hop.
+    pub relay_fallbacks: u32,
 }
 
 /// Streamed output.
@@ -306,6 +334,12 @@ struct Run<'a> {
     dtype: DType,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
+    relayed_steps: u32,
+    relay_fallbacks: u32,
+    /// Fallbacks that point at relaying itself (a hand-off that did not
+    /// arrive, a provider that does not relay); past a few the run stops
+    /// relaying.
+    relay_strikes: u32,
 }
 
 /// Why a provider call failed.
@@ -481,6 +515,9 @@ impl Pipeline {
             dtype: self.cfg.wire_dtype,
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
+            relayed_steps: 0,
+            relay_fallbacks: 0,
+            relay_strikes: 0,
         };
         let res = run.generate(prompt, params, max_new, &tx).await;
         run.close_all().await;
@@ -626,6 +663,8 @@ impl Run<'_> {
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
             prefill_ms,
             decode_ms: decode_started.elapsed().as_secs_f64() * 1000.0,
+            relayed_steps: self.relayed_steps,
+            relay_fallbacks: self.relay_fallbacks,
         })
     }
 
@@ -887,7 +926,14 @@ impl Run<'_> {
                 .max(self.p.cfg.pipeline_min_chunk.max(1) as usize)
                 .min(max_chunk);
             if tokens.len() > chunk {
-                match self.prefill_pipelined(tokens, chunk).await {
+                // Streamed through the route provider to provider when
+                // relaying, else overlapped round trips.
+                let r = if self.relay_on() {
+                    self.prefill_relayed(tokens, chunk).await
+                } else {
+                    self.prefill_pipelined(tokens, chunk).await
+                };
+                match r {
                     Ok(Prefilled::Done(h)) => return Ok(h),
                     Ok(Prefilled::Upto(done)) => pos = done,
                     Err(HopError::Fatal(e)) => return Err(e),
@@ -1098,8 +1144,21 @@ impl Run<'_> {
         }
     }
 
-    async fn run_chain(&mut self, pos: u32, mut x: Tensor) -> Result<Tensor, HopError> {
-        for i in 0..self.hops.len() {
+    async fn run_chain(&mut self, pos: u32, x: Tensor) -> Result<Tensor, HopError> {
+        if self.relay_on() {
+            return self.run_chain_relayed(pos, x).await;
+        }
+        self.run_chain_from(0, pos, x).await
+    }
+
+    /// Run hops `from..` one at a time, each a round trip from here.
+    async fn run_chain_from(
+        &mut self,
+        from: usize,
+        pos: u32,
+        mut x: Tensor,
+    ) -> Result<Tensor, HopError> {
+        for i in from..self.hops.len() {
             x = self.hop_forward(i, pos, x).await?;
         }
         Ok(x)
@@ -1503,6 +1562,8 @@ pub fn describe_route(route: &[(String, u32, u32)]) -> String {
 
 #[allow(dead_code)]
 fn _assert_layer_range(_: LayerRange) {}
+
+pub mod relayed;
 
 #[cfg(test)]
 mod tests;
