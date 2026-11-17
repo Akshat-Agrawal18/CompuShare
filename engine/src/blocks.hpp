@@ -46,12 +46,20 @@ public:
     BlocksModel& operator=(const BlocksModel&) = delete;
 
     uint64_t weights_bytes() const { return weights_.bytes(); }
+    // KV bytes of a session of `n_layers` layers (default: every loaded one).
     uint64_t kv_bytes_for(uint32_t n_ctx) const;
+    uint64_t kv_bytes_for(uint32_t n_ctx, uint32_t n_layers) const;
     uint64_t kv_bytes_used() const { return kv_used_; }
     uint32_t n_sessions() const { return static_cast<uint32_t>(sessions_.size()); }
     const BlocksLimits& limits() const { return limits_; }
 
     void open_session(const proto::SessionId& id, uint32_t n_ctx);
+    // A session over model layers [layer_start, layer_end) only, which must
+    // lie inside the loaded range. Its FORWARDs run just those layers and
+    // its KV cache holds just those layers, so one loaded slice can serve
+    // routes that hand over at different layers.
+    void open_session(const proto::SessionId& id, uint32_t n_ctx, uint32_t layer_start,
+                      uint32_t layer_end);
     void close_session(const proto::SessionId& id);
     uint32_t session_length(const proto::SessionId& id) const;
 
@@ -102,9 +110,11 @@ private:
         uint32_t n_ctx = 0;
         uint32_t len = 0;
         uint64_t bytes = 0;
+        // Local layers [first, first + k.size()) of layers_.
+        uint32_t first = 0;
         ggml_context* ctx = nullptr;
         ggml_backend_buffer_t buf = nullptr;
-        std::vector<ggml_tensor*> k, v;  // per local layer
+        std::vector<ggml_tensor*> k, v;  // per layer of the session
         ~Session();
     };
 

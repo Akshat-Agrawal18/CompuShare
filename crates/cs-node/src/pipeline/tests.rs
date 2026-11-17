@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use cs_proto::announce::ProviderRecord;
 use cs_proto::{Backend, ErrorMsg, PeerKey, SwarmId};
@@ -80,7 +81,14 @@ struct Prov {
     layers: LayerRange,
     behave: Behave,
     calls: AtomicU32,
-    sessions: Mutex<HashMap<SessionId, (u64, u32)>>, // next step, len
+    sessions: Mutex<HashMap<SessionId, (u64, u32, LayerRange)>>, // next step, len, layers
+    /// Delay before every answer (a slow link or a slow machine).
+    delay: Duration,
+    /// Refuses f16 results larger than this, as the real engine does at
+    /// the f16 limit.
+    f16_limit: f32,
+    /// A modelled internet link and machine, for the simulation below.
+    link: Option<Arc<Link>>,
     /// First element of every cached row, per session.
     kv: Mutex<HashMap<SessionId, Vec<f32>>>,
 }
@@ -104,10 +112,23 @@ impl FakeNet {
                     calls: AtomicU32::new(0),
                     sessions: Mutex::new(HashMap::new()),
                     kv: Mutex::new(HashMap::new()),
+                    delay: Duration::ZERO,
+                    f16_limit: 65504.0,
+                    link: None,
                 },
             );
         }
         (Arc::new(Self { provs }), ids)
+    }
+
+    /// The same, with every provider answering after `delay`.
+    fn slow(spec: &[(u32, u32, Behave)], delay: Duration) -> (Arc<Self>, Vec<PeerId>) {
+        let (net, ids) = Self::new(spec);
+        let mut net = Arc::try_unwrap(net).unwrap_or_else(|_| panic!("unshared"));
+        for p in net.provs.values_mut() {
+            p.delay = delay;
+        }
+        (Arc::new(net), ids)
     }
 }
 
@@ -126,7 +147,7 @@ impl Transport for FakeNet {
                     throughput_tps: 10.0,
                     free_sessions: 4,
                     max_sessions: 4,
-                    n_ctx_max: 1024,
+                    n_ctx_max: 8192,
                     issued_at: 0,
                     expires_at: 1,
                     seq: 0,
@@ -145,9 +166,9 @@ impl Transport for FakeNet {
         let p = &self.provs[&peer];
         Ok(match req {
             SessionRequest::Open { n_ctx, layers, .. } => {
-                assert_eq!(layers, p.layers);
+                assert!(p.layers.covers(&layers), "session outside the served range");
                 let id = SessionId(crate::random_bytes().unwrap());
-                p.sessions.lock().unwrap().insert(id, (0, 0));
+                p.sessions.lock().unwrap().insert(id, (0, 0, layers));
                 SessionResponse::Opened {
                     session_id: id,
                     n_ctx,
@@ -173,8 +194,14 @@ impl Transport for FakeNet {
         {
             return Err(NetError::Timeout(peer));
         }
+        if !p.delay.is_zero() {
+            tokio::time::sleep(p.delay).await;
+        }
+        if let Some(l) = &p.link {
+            l.carry(&req.tensor).await;
+        }
         let mut s = p.sessions.lock().unwrap();
-        let Some((step, len)) = s.get_mut(&req.session_id) else {
+        let Some((step, len, layers)) = s.get_mut(&req.session_id) else {
             return Ok(ForwardResponse::Error(ErrorMsg::new(
                 ErrorCode::NotFound,
                 "no session",
@@ -184,7 +211,7 @@ impl Transport for FakeNet {
         assert!(req.pos <= *len, "pos {} beyond len {}", req.pos, len);
         *step += 1;
         *len = req.pos + req.tensor.n_tokens();
-        let add = p.layers.len() as f32 + if p.behave == Behave::Cheat { 3.0 } else { 0.0 };
+        let add = layers.len() as f32 + if p.behave == Behave::Cheat { 3.0 } else { 0.0 };
         let input = req.tensor.to_f32();
         let mut kvs = p.kv.lock().unwrap();
         let kv = kvs.entry(req.session_id).or_default();
@@ -199,9 +226,18 @@ impl Transport for FakeNet {
             v.extend(row.iter().map(|x| x + add + c));
             kv.push(row[0]);
         }
+        let out = Tensor::from_f32(req.tensor.n_tokens(), N_EMBD, &v).unwrap();
+        if req.tensor.dtype() == DType::F16 && v.iter().any(|x| x.abs() > p.f16_limit) {
+            // The engine refuses before it touches the session.
+            *step -= 1;
+            return Ok(ForwardResponse::Error(ErrorMsg::new(
+                ErrorCode::BadRequest,
+                "result is not representable in f16",
+            )));
+        }
         Ok(ForwardResponse::Ok {
             step: req.step,
-            tensor: Tensor::from_f32(req.tensor.n_tokens(), N_EMBD, &v).unwrap(),
+            tensor: out.convert(req.tensor.dtype()).unwrap(),
         })
     }
 }
@@ -281,8 +317,9 @@ async fn failover_same_range_replays() {
 }
 
 #[tokio::test]
-async fn failover_with_replan() {
-    // The only 4..8 provider dies; 0..8 exists as an alternative route.
+async fn failover_to_part_of_a_wider_provider() {
+    // The only 4..8 provider dies. The 0..8 provider takes over just
+    // layers 4..8, so the first hop keeps its cache.
     let (net, _) = FakeNet::new(&[
         (0, 4, Behave::Honest),
         (4, 8, Behave::DieAfter(2)),
@@ -310,7 +347,224 @@ async fn failover_with_replan() {
     let (out, s) = run_gen(&p, vec![10], &params(4)).await;
     assert_eq!(out, "<18><26><34><42>");
     assert!(s.failovers >= 1);
-    assert_eq!(s.route.len(), 1);
+    assert_eq!(
+        s.route,
+        vec![(first.to_string(), 0, 4), (whole.to_string(), 4, 8)]
+    );
+}
+
+#[tokio::test]
+async fn failover_with_replan() {
+    // The only provider covering 4..8 dies and nobody else covers that
+    // range, so the route is planned again: 0..6 then 6..8.
+    let (net, _) = FakeNet::new(&[
+        (0, 4, Behave::Honest),
+        (4, 8, Behave::DieAfter(2)),
+        (0, 6, Behave::Honest),
+        (6, 8, Behave::Honest),
+    ]);
+    let (p, stats) = pipeline(net, 0.0);
+    let recs = p.net.find_records(ManifestId([1; 32])).await;
+    let by = |a: u32, b: u32| {
+        recs.iter()
+            .find(|r| r.record.layers.start() == a && r.record.layers.end() == b)
+            .unwrap()
+            .peer_id
+    };
+    for _ in 0..5 {
+        stats.success(&by(0, 6), 5000.0);
+        stats.success(&by(6, 8), 5000.0);
+        stats.success(&by(0, 4), 10.0);
+        stats.success(&by(4, 8), 10.0);
+    }
+    let (out, s) = run_gen(&p, vec![10], &params(4)).await;
+    assert_eq!(out, "<18><26><34><42>");
+    assert!(s.failovers >= 1);
+    assert_eq!(
+        s.route.iter().map(|(_, a, b)| (*a, *b)).collect::<Vec<_>>(),
+        vec![(0, 6), (6, 8)]
+    );
+}
+
+#[tokio::test]
+async fn overlapping_providers_serve_one_model() {
+    // Neither pair abuts; the route hands over inside the overlap.
+    let (net, _) = FakeNet::new(&[(0, 5, Behave::Honest), (3, 8, Behave::Honest)]);
+    let (p, _) = pipeline(net, 0.0);
+    let (out, s) = run_gen(&p, vec![10], &params(4)).await;
+    assert_eq!(out, "<18><26><34><42>");
+    assert_eq!(s.route.len(), 2);
+    assert_eq!(s.route[0].1, 0);
+    assert_eq!(s.route[0].2, s.route[1].1);
+    assert_eq!(s.route[1].2, 8);
+}
+
+/// A long prompt over three hops: the pipelined prefill gives the same
+/// tokens as sending one chunk at a time, in far fewer rounds.
+#[tokio::test]
+async fn pipelined_prefill_matches_sequential_and_overlaps_hops() {
+    let spec = [
+        (0, 3, Behave::Context),
+        (3, 6, Behave::Context),
+        (6, 8, Behave::Context),
+    ];
+    let prompt: Vec<i32> = (0..96).map(|i| 5 + (i * 7) % 11).collect();
+    let delay = Duration::from_millis(40);
+    let mut texts = Vec::new();
+    let mut times = Vec::new();
+    for pipelined in [false, true] {
+        let (net, _) = FakeNet::slow(&spec, delay);
+        let stats = Arc::new(LocalStats::in_memory());
+        let mut cfg = PipelineConfig::new(ManifestId([1; 32]));
+        cfg.audit_rate = 0.0;
+        cfg.prefill_chunk = 16;
+        cfg.pipeline_min_chunk = 16;
+        cfg.pipelined_prefill = pipelined;
+        let p = Pipeline::new(Arc::new(FakeHead), net.clone(), stats, cfg);
+        let (out, s) = run_gen(&p, prompt.clone(), &params(3)).await;
+        assert_eq!(s.prompt_tokens, 96);
+        texts.push(out);
+        times.push(s.prefill_ms);
+        // Every provider saw every chunk exactly once (plus decode steps).
+        for v in net.provs.values() {
+            assert_eq!(v.calls.load(Ordering::SeqCst), 6 + 2);
+        }
+    }
+    assert_eq!(texts[0], texts[1]);
+    // 6 chunks over 3 hops: 18 calls in a row against 8 overlapped rounds.
+    assert!(
+        times[1] < times[0] * 0.65,
+        "sequential {} ms, pipelined {} ms",
+        times[0],
+        times[1]
+    );
+}
+
+#[tokio::test]
+async fn pipelined_prefill_survives_failures_and_audits() {
+    let prompt: Vec<i32> = (0..40).map(|i| 5 + (i * 3) % 7).collect();
+    let mk = |spec: &[(u32, u32, Behave)], audit: f64, pipelined: bool| {
+        let (net, ids) = FakeNet::new(spec);
+        let stats = Arc::new(LocalStats::in_memory());
+        let mut cfg = PipelineConfig::new(ManifestId([1; 32]));
+        cfg.audit_rate = audit;
+        cfg.prefill_chunk = 4;
+        cfg.pipeline_min_chunk = 4;
+        cfg.pipelined_prefill = pipelined;
+        (
+            Pipeline::new(Arc::new(FakeHead), net, stats.clone(), cfg),
+            stats,
+            ids,
+        )
+    };
+    let honest = [(0, 4, Behave::Context), (4, 8, Behave::Context)];
+    let (p, _, _) = mk(&honest, 0.0, false);
+    let (want, _) = run_gen(&p, prompt.clone(), &params(5)).await;
+
+    // A provider dies in the middle of the prefill, with and without a
+    // spare for its exact range.
+    for spec in [
+        vec![
+            (0, 4, Behave::Context),
+            (4, 8, Behave::DieAfter(3)),
+            (4, 8, Behave::Context),
+        ],
+        vec![
+            (0, 4, Behave::DieAfter(2)),
+            (4, 8, Behave::Context),
+            (0, 8, Behave::Context),
+        ],
+        vec![
+            (0, 4, Behave::Context),
+            (4, 8, Behave::DieAfter(1)),
+            (0, 6, Behave::Context),
+            (6, 8, Behave::Context),
+        ],
+    ] {
+        let (p, stats, ids) = mk(&spec, 0.0, true);
+        // Prefer the route through the provider that will die.
+        for (i, (_, _, b)) in spec.iter().enumerate() {
+            let ms = if matches!(b, Behave::DieAfter(_)) || i == 0 || i == 1 {
+                10.0
+            } else {
+                5000.0
+            };
+            for _ in 0..5 {
+                stats.success(&ids[i], ms);
+            }
+        }
+        let (out, s) = run_gen(&p, prompt.clone(), &params(5)).await;
+        assert_eq!(out, want);
+        assert!(s.failovers >= 1, "{spec:?}", spec = spec.len());
+    }
+
+    // Every step audited, with an honest second provider per range.
+    let doubled = [
+        (0, 4, Behave::Context),
+        (4, 8, Behave::Context),
+        (0, 4, Behave::Context),
+        (4, 8, Behave::Context),
+    ];
+    let (p, _, _) = mk(&doubled, 1.0, true);
+    let (out, s) = run_gen(&p, prompt.clone(), &params(5)).await;
+    assert_eq!(out, want);
+    assert!(s.audits >= 10);
+    assert_eq!(s.audit_mismatches, 0);
+
+    // A cheater on the second hop is caught during the pipelined prefill.
+    let cheat = [
+        (0, 4, Behave::Context),
+        (4, 8, Behave::Cheat),
+        (4, 8, Behave::Context),
+        (4, 8, Behave::Context),
+    ];
+    let (p, stats, ids) = mk(&cheat, 1.0, true);
+    for _ in 0..5 {
+        stats.success(&ids[1], 1.0);
+        stats.success(&ids[0], 1.0);
+        stats.success(&ids[2], 50.0);
+        stats.success(&ids[3], 50.0);
+    }
+    let (out, s) = run_gen(&p, prompt.clone(), &params(5)).await;
+    assert_eq!(out, want);
+    assert!(s.audit_mismatches >= 1);
+}
+
+#[tokio::test]
+async fn hidden_states_travel_as_f16_and_fall_back_to_f32() {
+    let (net, _) = FakeNet::new(&[(0, 4, Behave::Honest), (4, 8, Behave::Honest)]);
+    let (p, _) = pipeline(net, 0.0);
+    let (out, s) = run_gen(&p, vec![10], &params(4)).await;
+    assert_eq!(out, "<18><26><34><42>");
+    assert_eq!(s.wire_dtype, "f16");
+    // 4 steps, 2 hops, one row of 4 elements, 2 bytes each.
+    assert_eq!(s.bytes_sent, 4 * 2 * 4 * 2);
+    assert_eq!(s.bytes_received, s.bytes_sent);
+
+    // Asked for f32: twice the bytes, same text.
+    let (net, _) = FakeNet::new(&[(0, 4, Behave::Honest), (4, 8, Behave::Honest)]);
+    let (mut p, _) = pipeline(net, 0.0);
+    p.cfg.wire_dtype = DType::F32;
+    let (out, s) = run_gen(&p, vec![10], &params(4)).await;
+    assert_eq!(out, "<18><26><34><42>");
+    assert_eq!(s.wire_dtype, "f32");
+    assert_eq!(s.bytes_sent, 4 * 2 * 4 * 4);
+
+    // A provider whose result does not fit in f16 says so; the run moves
+    // to f32, replays, and nobody is blamed.
+    let (net, ids) = FakeNet::new(&[(0, 4, Behave::Honest), (4, 8, Behave::Honest)]);
+    let mut net = Arc::try_unwrap(net).unwrap_or_else(|_| panic!("unshared"));
+    for v in net.provs.values_mut() {
+        v.f16_limit = 30.0;
+    }
+    let (p, stats) = pipeline(Arc::new(net), 0.0);
+    let (out, s) = run_gen(&p, vec![10], &params(4)).await;
+    assert_eq!(out, "<18><26><34><42>");
+    assert_eq!(s.wire_dtype, "f32");
+    assert_eq!(s.failovers, 0);
+    for id in &ids {
+        assert_eq!(stats.get(id).failures, 0);
+    }
 }
 
 #[tokio::test]
@@ -666,4 +920,193 @@ fn repeated_confirmed_losses_distrust() {
         !stats.get(&q).distrusted,
         "strikes never reach the saved file"
     );
+}
+
+/// A consumer's internet link and one provider's machine, as a queueing
+/// model on tokio's virtual clock. The consumer's uplink and downlink are
+/// shared by every provider (requests queue on them); each provider
+/// computes one step at a time.
+struct Link {
+    /// Shared by all providers of one consumer.
+    home: Arc<Home>,
+    /// Round-trip time to this provider.
+    rtt: Duration,
+    /// Layers this provider runs.
+    layers: u32,
+    busy_until: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+struct Home {
+    /// Consumer upload, bits per second.
+    up_bps: f64,
+    /// Consumer download, bits per second.
+    down_bps: f64,
+    /// Width of the modelled hidden state (the fake one is 4 wide).
+    n_embd: u32,
+    /// Compute per layer for one step: fixed part, and per row.
+    layer_base: Duration,
+    layer_row: Duration,
+    up_free: tokio::sync::Mutex<tokio::time::Instant>,
+    down_free: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+/// Occupy a one-at-a-time resource for `d`, after whoever holds it.
+async fn occupy(free_at: &tokio::sync::Mutex<tokio::time::Instant>, d: Duration) {
+    let until = {
+        let mut f = free_at.lock().await;
+        let start = (*f).max(tokio::time::Instant::now());
+        *f = start + d;
+        *f
+    };
+    tokio::time::sleep_until(until).await;
+}
+
+impl Link {
+    async fn carry(&self, t: &Tensor) {
+        let h = &self.home;
+        let bytes = f64::from(t.n_tokens()) * f64::from(h.n_embd) * t.dtype().size() as f64;
+        occupy(&h.up_free, Duration::from_secs_f64(bytes * 8.0 / h.up_bps)).await;
+        tokio::time::sleep(self.rtt / 2).await;
+        let work = (h.layer_base + h.layer_row * t.n_tokens()) * self.layers;
+        occupy(&self.busy_until, work).await;
+        tokio::time::sleep(self.rtt / 2).await;
+        occupy(
+            &h.down_free,
+            Duration::from_secs_f64(bytes * 8.0 / h.down_bps),
+        )
+        .await;
+    }
+}
+
+/// A head with room for long prompts.
+struct LongHead;
+
+#[async_trait]
+impl HeadEngine for LongHead {
+    fn info(&self) -> HeadInfo {
+        HeadInfo {
+            n_ctx_train: 8192,
+            ..FakeHead.info()
+        }
+    }
+    async fn tokenize(&self, text: &str, a: bool, b: bool) -> Result<Vec<i32>, EngineFailure> {
+        FakeHead.tokenize(text, a, b).await
+    }
+    async fn detokenize(&self, ids: &[i32]) -> Result<Vec<u8>, EngineFailure> {
+        FakeHead.detokenize(ids).await
+    }
+    async fn embed(&self, ids: &[i32]) -> Result<Tensor, EngineFailure> {
+        FakeHead.embed(ids).await
+    }
+    async fn logits_last(&self, h: &Tensor) -> Result<Vec<f32>, EngineFailure> {
+        FakeHead.logits_last(h).await
+    }
+    async fn logits_all(&self, h: &Tensor) -> Result<Vec<f32>, EngineFailure> {
+        FakeHead.logits_all(h).await
+    }
+}
+
+/// One simulated generation: seconds to the first token, tokens per
+/// second after it, and MiB of hidden states uploaded.
+async fn simulate(
+    hops: u32,
+    up_bps: f64,
+    prompt: usize,
+    new: u32,
+    improved: bool,
+) -> (f64, f64, f64, String) {
+    // A 32-layer, 4096-wide model (about 8B parameters) split evenly; the
+    // fake model has 8 layers, so each stands for 4.
+    let per = N_LAYER / hops;
+    let spec: Vec<(u32, u32, Behave)> = (0..hops)
+        .map(|i| (i * per, (i + 1) * per, Behave::Honest))
+        .collect();
+    let (net, _) = FakeNet::new(&spec);
+    let mut net = Arc::try_unwrap(net).unwrap_or_else(|_| panic!("unshared"));
+    let now = tokio::time::Instant::now();
+    let home = Arc::new(Home {
+        up_bps,
+        down_bps: up_bps.max(100e6),
+        n_embd: 4096,
+        layer_base: Duration::from_micros(600),
+        layer_row: Duration::from_micros(30),
+        up_free: tokio::sync::Mutex::new(now),
+        down_free: tokio::sync::Mutex::new(now),
+    });
+    for p in net.provs.values_mut() {
+        p.link = Some(Arc::new(Link {
+            home: home.clone(),
+            rtt: Duration::from_millis(60),
+            layers: p.layers.len() * 4,
+            busy_until: tokio::sync::Mutex::new(now),
+        }));
+    }
+    let mut cfg = PipelineConfig::new(ManifestId([1; 32]));
+    cfg.audit_rate = 0.0;
+    cfg.max_context = 8192;
+    if !improved {
+        cfg.wire_dtype = DType::F32;
+        cfg.pipelined_prefill = false;
+    }
+    let p = Pipeline::new(
+        Arc::new(LongHead),
+        Arc::new(net),
+        Arc::new(LocalStats::in_memory()),
+        cfg,
+    );
+    let ids: Vec<i32> = (0..prompt).map(|i| 5 + (i as i32 * 7) % 11).collect();
+    // The pipeline times itself with the wall clock, which the virtual
+    // clock does not move, so time the two phases from outside: a run that
+    // stops at the first token, and a full run.
+    let t0 = tokio::time::Instant::now();
+    run_gen(&p, ids.clone(), &params(1)).await;
+    let first = t0.elapsed().as_secs_f64();
+    let t1 = tokio::time::Instant::now();
+    let (text, s) = run_gen(&p, ids, &params(new)).await;
+    let total = t1.elapsed().as_secs_f64();
+    let rate = f64::from(new - 1) / (total - first);
+    // Scale the fake 4-wide rows to the modelled width.
+    let mib = s.bytes_sent as f64 * (4096.0 / f64::from(N_EMBD)) / (1024.0 * 1024.0);
+    (first, rate, mib, text)
+}
+
+/// Not a measurement of a real network: a model of one, so the effect of
+/// the pipeline's scheduling can be read off without one. Prints a table
+/// with `cargo test -p cs-node simulated_internet -- --nocapture`.
+///
+/// Assumptions: an 8B-class model (32 layers, 4096 wide) split evenly over
+/// 1 to 4 providers, each 60 ms away (round trip); the consumer uploads at
+/// 20 Mbit/s (a home line) or 500 Mbit/s (fibre or one building) and
+/// downloads at no less than 100 Mbit/s; a provider needs 0.6 ms per layer
+/// per step plus 0.03 ms per layer per row; a 2,000-token prompt and 64 new
+/// tokens. "Before" is f32 hidden states and one chunk through one hop at
+/// a time; "after" is f16 and the pipelined prefill.
+#[tokio::test(start_paused = true)]
+async fn simulated_internet_swarm() {
+    for up in [20e6, 500e6] {
+        println!("consumer upload {} Mbit/s", up / 1e6);
+        println!(
+            "providers | first token before -> after | tokens/s before -> after | upload before -> after"
+        );
+        for hops in [1u32, 2, 4] {
+            let (f0, r0, m0, t0) = simulate(hops, up, 2000, 64, false).await;
+            let (f1, r1, m1, t1) = simulate(hops, up, 2000, 64, true).await;
+            println!(
+                "{hops:9} | {f0:6.2} s -> {f1:5.2} s ({:.1}x) | {r0:5.2} -> {r1:5.2} ({:.2}x) | {m0:6.1} MiB -> {m1:5.1} MiB",
+                f0 / f1,
+                r1 / r0
+            );
+            // Same text either way.
+            assert_eq!(t0, t1);
+            // Never slower, and half the bytes.
+            assert!(f1 <= f0 * 1.001, "{hops} hops: {f1} s after, {f0} s before");
+            assert!(r1 >= r0 * 0.999);
+            assert!(m1 <= m0 * 0.51);
+            if hops >= 2 {
+                // With several hops the prompt no longer waits for each
+                // hop in turn.
+                assert!(f1 < f0 * 0.7, "{hops} hops: {f1} s after, {f0} s before");
+            }
+        }
+    }
 }

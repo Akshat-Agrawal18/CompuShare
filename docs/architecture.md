@@ -78,15 +78,45 @@ per prompt token (prefill). Tensors on the wire are capped at 64 MiB per
 request. Over the internet, speed is bounded by the round trips through the
 chain; a swarm on one local network is much faster.
 
+A hop does not have to use everything a provider serves. A session may
+cover any contiguous part of the provider's range, and the engine then
+runs only those layers. So providers serving `0..20` and `12..32` form a
+route for a 32-layer model: the planner picks a layer in the overlap where
+the first hands over to the second. Any set of providers whose ranges
+together cover the model works; the ranges need not line up.
+
 If a provider errors or times out, the consumer opens a session on another
-provider for the same range and replays that hop's inputs from position 0.
-If no other provider serves exactly that range, it plans a new route and
+provider whose range contains that hop's layers and replays the hop's
+inputs from position 0. If no other provider covers them, it plans a new
+route and
 replays every token so far through it. A `pos` smaller than the session
 length truncates the KV cache, which also serves regeneration.
 
-## Throughput: batching and speculative decoding
+## Fitting a model larger than one machine
 
-See [0003](decisions/0003-throughput-batching-speculative.md).
+`compushare provide` without `--layers` or `--blocks` serves as many layers
+as fit in the machine's free memory (80% of the available RAM minus
+512 MiB, or `[provider] memory_budget_mib`), counting the weights and the
+KV cache of two full-context sessions per layer. It then picks the
+least-covered window of that size. A 70B model nobody can hold alone is
+served once enough machines have each taken their share. See
+[0004](decisions/0004-capacity-and-transfer.md).
+
+## Throughput
+
+See [0003](decisions/0003-throughput-batching-speculative.md) and
+[0004](decisions/0004-capacity-and-transfer.md).
+
+- **Hidden states travel as f16**, half the bytes of f32. A value that
+  does not fit in f16 is never clipped: the generation switches to f32
+  and replays. f16 rounds, so output can differ from a local run by a
+  token where two candidates were nearly tied; `[consumer] wire_dtype =
+  "f32"` gives exact results.
+- **Prefill is pipelined.** With several hops the prompt is cut into
+  chunks, and while hop 2 runs chunk 1, hop 1 already runs chunk 2. A
+  chain then takes about as long as its slowest hop, not the sum of its
+  hops, as long as the consumer's upload link keeps up.
+- **Sessions open on all hops at once.**
 
 - **Providers batch.** Steps from concurrent sessions are queued and sent to
   `cs-engine` as one `FORWARD_BATCH` of up to 16 entries and

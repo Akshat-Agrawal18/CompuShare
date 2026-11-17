@@ -2,8 +2,9 @@
 //!
 //! Every request is validated before it reaches the engine:
 //!
-//! - sessions: manifest and layer range must match exactly what is served,
-//!   `n_ctx` must fit the per-session limit, and per-peer, global session and
+//! - sessions: the manifest must be the one served and the layer range a
+//!   contiguous part of the served range (a session over part of it runs
+//!   only those layers), `n_ctx` must fit the per-session limit, and per-peer, global session and
 //!   total-context budgets must have room;
 //! - forward: the session must exist, belong to the requesting peer and
 //!   predate the last engine restart; `step` must be the next expected one;
@@ -446,10 +447,16 @@ impl ProviderService {
         if manifest_id != self.cfg.manifest_id {
             return refuse(err(ErrorCode::NotFound, "model not served here"));
         }
-        if layers != self.cfg.layers {
+        if !self.cfg.layers.covers(&layers) {
             return refuse(err(
                 ErrorCode::NotFound,
-                "exactly the served layer range must be requested",
+                format!(
+                    "layers {}..{} are not all served here ({}..{} are)",
+                    layers.start(),
+                    layers.end(),
+                    self.cfg.layers.start(),
+                    self.cfg.layers.end()
+                ),
             ));
         }
         if n_ctx == 0 || n_ctx > self.cfg.n_ctx_max {
@@ -495,7 +502,16 @@ impl ProviderService {
                 },
             );
         }
-        match self.engine.open_session(engine_id, n_ctx).await {
+        // A session may cover any contiguous part of the served range, so
+        // providers whose ranges overlap can still be chained.
+        let opened = if layers == self.cfg.layers {
+            self.engine.open_session(engine_id, n_ctx).await
+        } else {
+            self.engine
+                .open_session_range(engine_id, n_ctx, layers)
+                .await
+        };
+        match opened {
             Ok(()) => {
                 let mut s = self.sessions.lock().await;
                 if let Some(x) = s.map.get_mut(&net_id) {
@@ -519,6 +535,9 @@ impl ProviderService {
                 refuse(match e {
                     EngineFailure::Budget(m) => err(ErrorCode::Busy, m),
                     EngineFailure::Crashed(_) => err(ErrorCode::Internal, "engine failure"),
+                    EngineFailure::BadRequest(m) if layers != self.cfg.layers => {
+                        err(ErrorCode::Unsupported, m)
+                    }
                     other => err(ErrorCode::Internal, other.to_string()),
                 })
             }
@@ -1149,6 +1168,10 @@ mod tests {
     #[derive(Default)]
     struct FakeBlocks {
         sessions: std::sync::Mutex<HashMap<[u8; 16], u32>>,
+        /// Layers per session opened over part of the range.
+        ranges: std::sync::Mutex<HashMap<[u8; 16], LayerRange>>,
+        /// Refuse sessions over part of the range.
+        no_ranges: AtomicBool,
         fail_next: AtomicBool,
         /// Next forward fails with BAD_ARG (e.g. a non-finite result).
         bad_next: AtomicBool,
@@ -1184,6 +1207,19 @@ mod tests {
             s.insert(id, n_ctx);
             Ok(())
         }
+        async fn open_session_range(
+            &self,
+            id: [u8; 16],
+            n_ctx: u32,
+            layers: LayerRange,
+        ) -> Result<(), EngineFailure> {
+            if self.no_ranges.load(Ordering::SeqCst) {
+                return Err(EngineFailure::BadRequest("no partial ranges".into()));
+            }
+            self.open_session(id, n_ctx).await?;
+            self.ranges.lock().unwrap().insert(id, layers);
+            Ok(())
+        }
         async fn forward(
             &self,
             id: [u8; 16],
@@ -1201,7 +1237,13 @@ mod tests {
             if self.bad_next.swap(false, Ordering::SeqCst) {
                 return Err(EngineFailure::BadRequest("result is not finite".into()));
             }
-            let v: Vec<f32> = input.to_f32().iter().map(|x| x + 4.0).collect();
+            let add = self
+                .ranges
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map_or(4.0, |r| r.len() as f32);
+            let v: Vec<f32> = input.to_f32().iter().map(|x| x + add).collect();
             Ok(Tensor::from_f32(input.n_tokens(), input.n_embd(), &v).unwrap())
         }
         async fn forward_batch(&self, steps: &[BatchStep]) -> Vec<Result<Tensor, EngineFailure>> {
@@ -1320,10 +1362,10 @@ mod tests {
     async fn session_budgets() {
         let (_e, s) = svc();
         let (a, b) = (peer(1), peer(2));
-        // Wrong range / manifest.
+        // A range that reaches outside the served one.
         let bad = SessionRequest::Open {
             manifest_id: ManifestId([1; 32]),
-            layers: LayerRange::new(0, 3).unwrap(),
+            layers: LayerRange::new(0, 5).unwrap(),
             n_ctx: 8,
             dtype: DType::F32,
         };
@@ -1510,6 +1552,48 @@ mod tests {
             SessionResponse::Error(e) if e.code == ErrorCode::Unsupported
         ));
         assert!(e.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sessions_over_part_of_the_served_range() {
+        let (e, s) = svc();
+        let a = peer(1);
+        let part = |x: u32, y: u32| SessionRequest::Open {
+            manifest_id: ManifestId([1; 32]),
+            layers: LayerRange::new(x, y).unwrap(),
+            n_ctx: 8,
+            dtype: DType::F32,
+        };
+        // Reaching outside the served 0..4 is refused before the engine.
+        assert!(matches!(
+            InboundHandler::session(&s, a.clone(), part(2, 5)).await,
+            SessionResponse::Error(e) if e.code == ErrorCode::NotFound
+        ));
+        assert!(e.sessions.lock().unwrap().is_empty());
+        // Layers 1..3 only: the engine runs two layers, not four.
+        let SessionResponse::Opened { session_id, .. } =
+            InboundHandler::session(&s, a.clone(), part(1, 3)).await
+        else {
+            panic!("not opened");
+        };
+        let out = run(&s, &a, fwd(session_id, 0, 0, 1, 4)).await.unwrap();
+        assert_eq!(out.to_f32(), vec![3.0; 4]);
+        // The whole range still goes through the plain open.
+        let whole = open(&s, &a, 8).await.unwrap();
+        let out = run(&s, &a, fwd(whole, 0, 0, 1, 4)).await.unwrap();
+        assert_eq!(out.to_f32(), vec![5.0; 4]);
+        assert_eq!(e.ranges.lock().unwrap().len(), 1);
+
+        // An engine that cannot do it: refused as unsupported, nothing leaks.
+        let (e, s) = svc();
+        e.no_ranges.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            InboundHandler::session(&s, a.clone(), part(1, 3)).await,
+            SessionResponse::Error(e) if e.code == ErrorCode::Unsupported
+        ));
+        assert!(e.sessions.lock().unwrap().is_empty());
+        assert_eq!(s.sessions.lock().await.map.len(), 0);
+        open(&s, &a, 8).await.unwrap();
     }
 
     #[tokio::test]

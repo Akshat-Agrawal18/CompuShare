@@ -44,6 +44,7 @@ enum class MsgType : uint16_t {
     Shutdown = 21,
     ForwardBatch = 23,
     TensorBatch = 24,
+    OpenSessionRange = 25,
     Error = 255,
 };
 
@@ -127,6 +128,13 @@ struct OpenSessionReq {
     SessionId session{};
     uint32_t n_ctx = 0;
 };
+// OPEN_SESSION for model layers [layer_start, layer_end) of the loaded ones.
+struct OpenSessionRangeReq {
+    SessionId session{};
+    uint32_t n_ctx = 0;
+    uint32_t layer_start = 0;
+    uint32_t layer_end = 0;
+};
 struct ForwardReq {
     SessionId session{};
     uint32_t pos = 0;
@@ -146,7 +154,7 @@ struct StatsReq {};
 struct ShutdownReq {};
 
 using Request = std::variant<HelloReq, LoadReq, TokenizeReq, DetokenizeReq, EmbedReq,
-                             OpenSessionReq, ForwardReq, ForwardBatchReq, LogitsReq, CloseSessionReq, StatsReq,
+                             OpenSessionReq, OpenSessionRangeReq, ForwardReq, ForwardBatchReq, LogitsReq, CloseSessionReq, StatsReq,
                              ShutdownReq>;
 
 struct ParseError {

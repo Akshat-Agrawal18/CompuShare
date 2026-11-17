@@ -7,6 +7,33 @@ break compatibility.
 
 ## [Unreleased]
 
+### Added
+
+- **Routes over overlapping layer ranges.** A session may cover any
+  contiguous part of the range a provider serves, so providers whose
+  ranges overlap or do not line up still form a route. Failover and audits
+  accept any provider that covers the hop's layers. New engine message
+  `OPEN_SESSION_RANGE`.
+- **Providers size themselves.** `compushare provide` without `--layers`
+  or `--blocks` serves as many layers as fit in free memory
+  (`[provider] memory_budget_mib` overrides the estimate) instead of
+  trying to load the whole model.
+- **Pipelined prefill.** With several providers, prompt chunks overlap
+  across hops (`[consumer] pipelined_prefill`, on by default).
+- `compushare chat --verbose` prints time to first token, tokens per
+  second and bytes of hidden states transferred.
+
+### Changed
+
+- **Hidden states travel as f16 by default**, half the bytes. A generation
+  falls back to f32 by itself when a value does not fit. f16 rounds, so
+  output can differ from a local run where two tokens were nearly tied;
+  set `[consumer] wire_dtype = "f32"` for exact results.
+- Sessions are opened on all hops of a route at once.
+- Placement picks the least-covered window anywhere in the model.
+
+See [decision 0004](docs/decisions/0004-capacity-and-transfer.md).
+
 ## [0.2.0] - unreleased
 
 A rewrite from scratch. The Go implementation (v0.1) never ran end to end

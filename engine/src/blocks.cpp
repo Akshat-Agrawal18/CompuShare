@@ -76,11 +76,27 @@ BlocksModel::BlocksModel(const GgufFile& f, const HParams& hp, uint32_t layer_st
 BlocksModel::~BlocksModel() = default;
 
 uint64_t BlocksModel::kv_bytes_for(uint32_t n_ctx) const {
+    return kv_bytes_for(n_ctx, static_cast<uint32_t>(layers_.size()));
+}
+
+uint64_t BlocksModel::kv_bytes_for(uint32_t n_ctx, uint32_t n_layers) const {
     const uint64_t row = ggml_row_size(GGML_TYPE_F16, hp_.n_embd_kv());
-    return uint64_t(layers_.size()) * 2u * row * n_ctx;
+    return uint64_t(n_layers) * 2u * row * n_ctx;
 }
 
 void BlocksModel::open_session(const proto::SessionId& id, uint32_t n_ctx) {
+    open_session(id, n_ctx, layer_start_, layer_end_);
+}
+
+void BlocksModel::open_session(const proto::SessionId& id, uint32_t n_ctx, uint32_t layer_start,
+                               uint32_t layer_end) {
+    if (layer_start >= layer_end || layer_start < layer_start_ || layer_end > layer_end_) {
+        fail(ErrorCode::BadArg, "session layers [" + std::to_string(layer_start) + ", " +
+                                    std::to_string(layer_end) + ") outside the loaded [" +
+                                    std::to_string(layer_start_) + ", " +
+                                    std::to_string(layer_end_) + ")");
+    }
+    const uint32_t n_layers = layer_end - layer_start;
     if (sessions_.count(id) != 0) fail(ErrorCode::BadState, "session already exists");
     if (n_ctx == 0 || n_ctx > limits_.n_ctx_max) {
         fail(ErrorCode::BadArg, "n_ctx " + std::to_string(n_ctx) + " outside [1, " +
@@ -90,7 +106,7 @@ void BlocksModel::open_session(const proto::SessionId& id, uint32_t n_ctx) {
         fail(ErrorCode::Budget, "max_sessions (" + std::to_string(limits_.max_sessions) +
                                     ") reached");
     }
-    const uint64_t need = kv_bytes_for(n_ctx);
+    const uint64_t need = kv_bytes_for(n_ctx, n_layers);
     if (need > limits_.kv_budget_bytes || kv_used_ > limits_.kv_budget_bytes - need) {
         fail(ErrorCode::Budget, "KV budget exceeded: need " + std::to_string(need) +
                                     " bytes, " +
@@ -101,12 +117,13 @@ void BlocksModel::open_session(const proto::SessionId& id, uint32_t n_ctx) {
     auto s = std::make_unique<Session>();
     s->n_ctx = n_ctx;
     s->bytes = need;
+    s->first = layer_start - layer_start_;
     ggml_init_params p{};
-    p.mem_size = ggml_tensor_overhead() * (2 * layers_.size() + 1);
+    p.mem_size = ggml_tensor_overhead() * (2 * size_t(n_layers) + 1);
     p.no_alloc = true;
     s->ctx = ggml_init(p);
     if (s->ctx == nullptr) fail(ErrorCode::Internal, "ggml_init failed");
-    for (size_t i = 0; i < layers_.size(); ++i) {
+    for (uint32_t i = 0; i < n_layers; ++i) {
         s->k.push_back(ggml_new_tensor_2d(s->ctx, GGML_TYPE_F16, hp_.n_embd_kv(), n_ctx));
         // V is stored transposed: one row of n_ctx positions per channel.
         s->v.push_back(ggml_new_tensor_2d(s->ctx, GGML_TYPE_F16, n_ctx, hp_.n_embd_kv()));
@@ -221,7 +238,11 @@ void BlocksModel::forward_batch(std::vector<BatchItem>& items) {
                 forward(it.id, it.pos, it.in, it.n_tokens, it.out, it.validate);
                 continue;
             }
-            if (rows + it.n_tokens > kUbatch || group.size() >= kMaxGraphEntries) flush();
+            // One graph runs one set of layers for all its rows.
+            const bool same_layers = group.empty() || (group[0].s->first == s.first &&
+                                                       group[0].s->k.size() == s.k.size());
+            if (rows + it.n_tokens > kUbatch || group.size() >= kMaxGraphEntries || !same_layers)
+                flush();
             Pending p;
             p.item = &it;
             p.s = &s;
@@ -362,10 +383,10 @@ void BlocksModel::run_ubatch(Session& s, uint32_t pos, const float* in, uint32_t
     ggml_set_input(mask);
 
     ggml_tensor* x = x_in;
-    for (size_t li = 0; li < layers_.size(); ++li) {
-        const Layer& L = layers_[li];
-        ggml_tensor* kc = s.k[li];
-        ggml_tensor* vc = s.v[li];
+    for (size_t si = 0; si < s.k.size(); ++si) {
+        const Layer& L = layers_[s.first + si];
+        ggml_tensor* kc = s.k[si];
+        ggml_tensor* vc = s.v[si];
 
         ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp_.rms_eps), L.attn_norm);
 
@@ -524,9 +545,12 @@ void BlocksModel::run_graph(std::vector<Pending>& group) {
 
     // Row-wise work (norms, projections, RoPE, FFN) runs once over all
     // rows; attention runs per session over its own cache.
+    // Every session in a group covers the same layers (see forward_batch).
+    const uint32_t first = parts[0].s->first;
+    const size_t n_sess_layers = parts[0].s->k.size();
     ggml_tensor* x = x_in;
-    for (size_t li = 0; li < layers_.size(); ++li) {
-        const Layer& L = layers_[li];
+    for (size_t li = 0; li < n_sess_layers; ++li) {
+        const Layer& L = layers_[first + li];
         ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp_.rms_eps), L.attn_norm);
 
         ggml_tensor *q = nullptr, *k = nullptr, *v = nullptr;

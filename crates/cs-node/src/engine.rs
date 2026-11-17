@@ -81,8 +81,24 @@ pub trait BlockEngine: Send + Sync + 'static {
     fn accepts_dtype(&self, dtype: cs_proto::DType) -> bool {
         matches!(dtype, cs_proto::DType::F32 | cs_proto::DType::F16)
     }
-    /// Open a KV session.
+    /// Open a KV session over every loaded layer.
     async fn open_session(&self, id: [u8; 16], n_ctx: u32) -> Result<(), EngineFailure>;
+    /// Open a KV session over `layers` only, which lie inside the loaded
+    /// range: its forwards run just those layers. Engines that cannot do
+    /// this refuse, and the provider then serves only its exact range.
+    async fn open_session_range(
+        &self,
+        id: [u8; 16],
+        n_ctx: u32,
+        layers: cs_proto::LayerRange,
+    ) -> Result<(), EngineFailure> {
+        let _ = (id, n_ctx);
+        Err(EngineFailure::BadRequest(format!(
+            "this engine cannot run only layers {}..{}",
+            layers.start(),
+            layers.end()
+        )))
+    }
     /// Run the blocks.
     async fn forward(
         &self,
@@ -237,6 +253,22 @@ impl BlockEngine for ProcessBlocks {
     async fn open_session(&self, id: [u8; 16], n_ctx: u32) -> Result<(), EngineFailure> {
         let mut e = self.p.engine.lock().await;
         match e.open_session(id, n_ctx).await {
+            Ok(()) => Ok(()),
+            Err(err) => Err(self.p.fail(&mut e, err).await),
+        }
+    }
+
+    async fn open_session_range(
+        &self,
+        id: [u8; 16],
+        n_ctx: u32,
+        layers: cs_proto::LayerRange,
+    ) -> Result<(), EngineFailure> {
+        let mut e = self.p.engine.lock().await;
+        match e
+            .open_session_range(id, n_ctx, layers.start(), layers.end())
+            .await
+        {
             Ok(()) => Ok(()),
             Err(err) => Err(self.p.fail(&mut e, err).await),
         }

@@ -158,8 +158,14 @@ pub struct ProviderSection {
     pub max_sessions_per_peer: u32,
     /// Largest context per session.
     pub n_ctx_max: u32,
-    /// KV cache budget, MiB (passed to the engine).
+    /// KV cache budget, MiB (passed to the engine). When the layer count
+    /// is sized from memory, the engine gets the smaller of this and what
+    /// the memory budget leaves after the weights.
     pub kv_budget_mib: u64,
+    /// Memory this provider may use for weights and KV caches, MiB.
+    /// Default: 80% of the available RAM minus 512 MiB. Set it when the
+    /// layers live on a GPU (to its free VRAM) or to share the machine.
+    pub memory_budget_mib: Option<u64>,
     /// Idle session timeout, seconds.
     pub idle_timeout_secs: u64,
     /// How long a step waits for steps of other sessions to batch with,
@@ -176,6 +182,7 @@ impl Default for ProviderSection {
             max_sessions_per_peer: 2,
             n_ctx_max: 4096,
             kv_budget_mib: 4096,
+            memory_budget_mib: None,
             idle_timeout_secs: 300,
             batch_window_ms: 2,
             batch_max_rows: 512,
@@ -202,6 +209,12 @@ pub struct ConsumerSection {
     pub draft_model: Option<PathBuf>,
     /// Draft tokens per step to start with; adapts within 1..=8.
     pub draft_tokens: u32,
+    /// Element type of hidden states on the network: `f16` (default, half
+    /// the bytes; a generation falls back to f32 by itself if a value does
+    /// not fit) or `f32`.
+    pub wire_dtype: String,
+    /// Overlap prompt chunks across providers when a route has several.
+    pub pipelined_prefill: bool,
 }
 
 impl Default for ConsumerSection {
@@ -213,6 +226,8 @@ impl Default for ConsumerSection {
             chat_template: None,
             draft_model: None,
             draft_tokens: 4,
+            wire_dtype: "f16".into(),
+            pipelined_prefill: true,
         }
     }
 }

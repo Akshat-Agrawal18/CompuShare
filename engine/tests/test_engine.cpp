@@ -497,6 +497,99 @@ TEST(forward_batch_equals_sequential) {
     }
 }
 
+// A session over part of the loaded layers gives exactly what an engine
+// loaded with only those layers gives, alone and inside a batch, and
+// chaining two parts of one engine equals the whole range.
+TEST(layer_range_sessions) {
+    for (const char* name : {"tiny-f32", "tiny-q8_0", "tiny-qwen2-f32"}) {
+        const std::string f = model(std::string(name) + ".gguf");
+        Client whole, part;
+        whole.hello();
+        part.hello();
+        const uint32_t E = whole.load(f, 1, 0, 4);
+        part.load(f, 1, 1, 3);
+        part.open(sid(1), 64);
+        whole.open_range(sid(1), 64, 1, 3);
+        whole.open(sid(4), 64);
+
+        // Prefill, a decode row, then regeneration from position 3.
+        const std::vector<std::pair<uint32_t, uint32_t>> steps = {{0, 6}, {6, 1}, {3, 2}};
+        uint32_t seed = 700;
+        for (const auto& [pos, n] : steps) {
+            const auto x = random_hidden(n, E, seed++);
+            const auto want = part.forward(sid(1), pos, x);
+            const auto got = whole.forward(sid(1), pos, x);
+            check_close(want, got, std::string(name) + " layers 1..3 at " + std::to_string(pos));
+        }
+
+        // Chain 0..1 -> 1..3 -> 3..4 on fresh sessions against 0..4.
+        whole.open_range(sid(5), 64, 0, 1);
+        whole.open_range(sid(6), 64, 1, 3);
+        whole.open_range(sid(7), 64, 3, 4);
+        for (const auto& [pos, n] : steps) {
+            const auto x = random_hidden(n, E, seed++);
+            const auto full = whole.forward(sid(4), pos, x);
+            const auto h1 = whole.forward(sid(5), pos, x);
+            const auto h2 = whole.forward(sid(6), pos, h1);
+            const auto h3 = whole.forward(sid(7), pos, h2);
+            check_close(full, h3, std::string(name) + " chained parts at " + std::to_string(pos));
+        }
+
+        // One batch mixing sessions with different layers: each entry gets
+        // what its own FORWARD gives.
+        Client ref;
+        ref.hello();
+        ref.load(f, 1, 0, 4);
+        ref.open_range(sid(5), 64, 0, 1);
+        ref.open_range(sid(6), 64, 1, 3);
+        ref.open_range(sid(7), 64, 3, 4);
+        ref.open(sid(4), 64);
+        Client bat;
+        bat.hello();
+        bat.load(f, 1, 0, 4);
+        bat.open_range(sid(5), 64, 0, 1);
+        bat.open_range(sid(6), 64, 1, 3);
+        bat.open_range(sid(7), 64, 3, 4);
+        bat.open(sid(4), 64);
+        std::vector<Client::BatchEntry> es = {
+            {sid(5), 0, random_hidden(3, E, 801)},
+            {sid(6), 0, random_hidden(1, E, 802)},
+            {sid(4), 0, random_hidden(2, E, 803)},
+            {sid(7), 0, random_hidden(4, E, 804)},
+        };
+        const auto got = bat.forward_batch(es);
+        for (size_t i = 0; i < es.size(); ++i) {
+            CHECK_MSG(got[i].code == 0, got[i].message);
+            const auto want = ref.forward(es[i].s, es[i].pos, es[i].x);
+            check_close(want, got[i].y, std::string(name) + " mixed batch entry " + std::to_string(i));
+        }
+    }
+}
+
+TEST(layer_range_session_limits) {
+    const std::string f = model("tiny-f32.gguf");
+    // KV bytes per layer of a session = 2 (K,V) * n_ctx * n_embd_kv(32) * 2 bytes
+    const uint64_t per_layer = 2ull * 64 * 32 * 2;
+    Client c;
+    c.hello();
+    c.load(f, 1, 1, 4, 128, 8, 3 * per_layer);
+    // Outside the loaded range, or empty.
+    CHECK(err_of(c.call(MsgType::OpenSessionRange, Client::open_range_payload(sid(1), 64, 0, 2))) == 3);
+    CHECK(err_of(c.call(MsgType::OpenSessionRange, Client::open_range_payload(sid(1), 64, 2, 5))) == 3);
+    CHECK(err_of(c.call(MsgType::OpenSessionRange, Client::open_range_payload(sid(1), 64, 2, 2))) == 3);
+    // A one-layer session reserves one layer of KV, not three.
+    c.open_range(sid(1), 64, 1, 2);
+    Response st = c.ok(MsgType::Stats, Payload{}, MsgType::StatsOk);
+    CHECK(st.at<uint64_t>(4) == per_layer);
+    c.open_range(sid(2), 64, 2, 4);
+    st = c.ok(MsgType::Stats, Payload{}, MsgType::StatsOk);
+    CHECK(st.at<uint64_t>(4) == 3 * per_layer);
+    // The budget is spent.
+    CHECK(err_of(c.call(MsgType::OpenSessionRange, Client::open_range_payload(sid(3), 64, 3, 4))) == 5);
+    c.ok(MsgType::CloseSession, Payload().session(sid(1)), MsgType::Ok);
+    c.open_range(sid(3), 64, 3, 4);
+}
+
 TEST(forward_batch_many_entries_and_long_rows) {
     // 20 sessions (more than one graph holds) plus a 600-row prefill
     // (longer than one ubatch) in one request.

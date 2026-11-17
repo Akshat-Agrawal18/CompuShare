@@ -13,9 +13,20 @@
 //!   the outputs are compared with a relative tolerance. On a mismatch both
 //!   are recorded and the less trusted one is never used again; if that is
 //!   the primary, the auditor (already in sync) takes over the hop.
+//!
+//! Three things keep the network from being the bottleneck:
+//!
+//! - **16-bit activations.** Hidden states cross the network as f16 by
+//!   default, half the bytes of f32. If a value does not fit in f16 the
+//!   run switches to f32 and replays; nothing is clipped.
+//! - **Pipelined prefill.** With two or more hops the prompt is cut into
+//!   chunks, and while hop 2 works on chunk 1, hop 1 already works on chunk
+//!   2. The chain then costs about as much as its slowest hop, not the sum.
+//! - **Sessions open in parallel** on every hop of a route.
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -85,6 +96,13 @@ pub struct PipelineConfig {
     pub step_timeout: Duration,
     /// Most tokens per forward request during prefill.
     pub prefill_chunk: u32,
+    /// Overlap prompt chunks across hops when the route has several.
+    pub pipelined_prefill: bool,
+    /// Smallest chunk the pipelined prefill cuts a prompt into.
+    pub pipeline_min_chunk: u32,
+    /// Element type of hidden states on the network. `F16` halves the
+    /// bytes; a run falls back to `F32` if a value does not fit.
+    pub wire_dtype: DType,
     /// Hard cap on context.
     pub max_context: u32,
 }
@@ -101,6 +119,9 @@ impl PipelineConfig {
             max_failovers: 8,
             step_timeout: Duration::from_secs(120),
             prefill_chunk: 512,
+            pipelined_prefill: true,
+            pipeline_min_chunk: 32,
+            wire_dtype: DType::F16,
             max_context: 8192,
         }
     }
@@ -168,6 +189,18 @@ pub struct GenSummary {
     pub draft_proposed: u32,
     /// Draft tokens the main model accepted.
     pub draft_accepted: u32,
+    /// Element type the hidden states ended up travelling in: `f16` or
+    /// `f32`.
+    pub wire_dtype: &'static str,
+    /// Bytes of hidden states sent to providers.
+    pub bytes_sent: u64,
+    /// Bytes of hidden states received from providers.
+    pub bytes_received: u64,
+    /// Time from the start to the first sampled token, ms (route planning,
+    /// session opens and prefill).
+    pub prefill_ms: f64,
+    /// Time spent generating after the first token, ms.
+    pub decode_ms: f64,
 }
 
 /// Streamed output.
@@ -219,8 +252,10 @@ impl std::fmt::Debug for Pipeline {
 
 #[derive(Debug)]
 enum HopError {
-    /// No replacement for this exact range: plan a new route.
+    /// No replacement for this range: plan a new route.
     Replan,
+    /// A value does not fit in f16: redo the run's sessions in f32.
+    Widen,
     Fatal(PipelineError),
 }
 
@@ -233,6 +268,8 @@ impl From<PipelineError> for HopError {
 #[derive(Debug, Clone)]
 struct Hop {
     info: RecordInfo,
+    /// Layers this hop runs (inside `info.record.layers`).
+    layers: LayerRange,
     session: SessionId,
     step: u64,
     /// Inputs sent so far: (pos, tensor), contiguous from 0.
@@ -265,6 +302,36 @@ struct Run<'a> {
     draft_session: Option<DraftSession>,
     draft_proposed: u32,
     draft_accepted: u32,
+    /// Element type of this run's sessions.
+    dtype: DType,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+}
+
+/// Why a provider call failed.
+#[derive(Debug)]
+struct CallError {
+    why: String,
+    /// The provider's own error code, when it answered with an error.
+    code: Option<ErrorCode>,
+}
+
+impl CallError {
+    fn local(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            code: None,
+        }
+    }
+}
+
+/// How a pipelined prefill ended.
+enum Prefilled {
+    /// Every chunk went through every hop; the last chunk's output.
+    Done(Tensor),
+    /// It stopped early. This many leading tokens are through every hop;
+    /// the caller goes on one chunk at a time from there.
+    Upto(usize),
 }
 
 fn rel_diff(a: &Tensor, b: &Tensor) -> f32 {
@@ -411,6 +478,9 @@ impl Pipeline {
             draft_session: None,
             draft_proposed: 0,
             draft_accepted: 0,
+            dtype: self.cfg.wire_dtype,
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
         };
         let res = run.generate(prompt, params, max_new, &tx).await;
         run.close_all().await;
@@ -456,22 +526,13 @@ impl Run<'_> {
     ) -> Result<GenSummary, PipelineError> {
         let head = self.p.head.clone();
         let info = head.info();
+        let started = Instant::now();
         self.records = self.p.net.find_records(self.p.cfg.manifest_id).await;
         self.plan_and_open().await?;
 
         let mut tokens = prompt;
         let prompt_tokens = tokens.len() as u32;
-        let chunk = self.rows_per_request();
-        let mut pos = 0usize;
-        let mut hidden = None;
-        while pos < tokens.len() {
-            let end = (pos + chunk).min(tokens.len());
-            let ids = tokens[pos..end].to_vec();
-            hidden = Some(self.step(pos as u32, &ids, &tokens).await?);
-            pos = end;
-        }
-        let mut hidden =
-            hidden.ok_or_else(|| PipelineError::InvalidParams("empty prompt".into()))?;
+        let mut hidden = self.prefill(&tokens).await?;
 
         let mut sampler = Sampler::new(params.sampling.clone());
         let mut utf8 = Utf8Stream::new();
@@ -495,6 +556,8 @@ impl Run<'_> {
         let mut logits = head.logits_last(&hidden).await?;
         // Tokens chosen but not yet emitted.
         let mut next = vec![sampler.sample(&mut logits, &tokens)];
+        let prefill_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let decode_started = Instant::now();
         let finish = 'decode: loop {
             for tok in next.drain(..) {
                 if tok == info.eos {
@@ -551,16 +614,18 @@ impl Run<'_> {
             route: self
                 .hops
                 .iter()
-                .map(|h| {
-                    (
-                        h.info.peer_id.to_string(),
-                        h.info.record.layers.start(),
-                        h.info.record.layers.end(),
-                    )
-                })
+                .map(|h| (h.info.peer_id.to_string(), h.layers.start(), h.layers.end()))
                 .collect(),
             draft_proposed: self.draft_proposed,
             draft_accepted: self.draft_accepted,
+            wire_dtype: match self.dtype {
+                DType::F16 => "f16",
+                DType::F32 => "f32",
+            },
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            prefill_ms,
+            decode_ms: decode_started.elapsed().as_secs_f64() * 1000.0,
         })
     }
 
@@ -671,21 +736,30 @@ impl Run<'_> {
                     self.records.len()
                 )));
             };
+            // Open every hop's session at once: one round trip for the
+            // whole route instead of one per hop.
+            let opens = futures::future::join_all(
+                plan.iter().map(|h| self.open_session(&h.info, h.layers)),
+            )
+            .await;
             let mut hops = Vec::with_capacity(plan.len());
             let mut failed = false;
-            for info in plan {
-                match self.open_session(&info).await {
-                    Ok(session) => hops.push(Hop {
-                        info,
-                        session,
-                        step: 0,
-                        history: Vec::new(),
-                    }),
+            for (h, r) in plan.into_iter().zip(opens) {
+                match r {
+                    Ok(session) => {
+                        self.opened.push((h.info.peer_id, session));
+                        hops.push(Hop {
+                            info: h.info,
+                            layers: h.layers,
+                            session,
+                            step: 0,
+                            history: Vec::new(),
+                        });
+                    }
                     Err(why) => {
-                        tracing::info!(peer = %info.peer_id, %why, "cannot open session; replanning");
-                        self.exclude.insert(info.peer_id);
+                        tracing::info!(peer = %h.info.peer_id, %why, "cannot open session; replanning");
+                        self.exclude.insert(h.info.peer_id);
                         failed = true;
-                        break;
                     }
                 }
             }
@@ -697,7 +771,7 @@ impl Run<'_> {
                 continue;
             }
             tracing::info!(
-                route = ?hops.iter().map(|h| (h.info.peer_id.to_string(), h.info.record.layers.start(), h.info.record.layers.end())).collect::<Vec<_>>(),
+                route = ?hops.iter().map(|h| (h.info.peer_id.to_string(), h.layers.start(), h.layers.end())).collect::<Vec<_>>(),
                 "route planned"
             );
             self.auditors = (0..hops.len()).map(|_| None).collect();
@@ -706,21 +780,24 @@ impl Run<'_> {
         }
     }
 
-    async fn open_session(&mut self, info: &RecordInfo) -> Result<SessionId, String> {
+    /// Open a session for `layers` on a provider. The caller records it
+    /// in `opened`.
+    async fn open_session(
+        &self,
+        info: &RecordInfo,
+        layers: LayerRange,
+    ) -> Result<SessionId, String> {
         let req = SessionRequest::Open {
             manifest_id: self.p.cfg.manifest_id,
-            layers: info.record.layers,
+            layers,
             n_ctx: self.n_ctx,
-            dtype: DType::F32,
+            dtype: self.dtype,
         };
         let t = self.p.cfg.step_timeout;
         match tokio::time::timeout(t, self.p.net.session(info.peer_id, req)).await {
             Ok(Ok(SessionResponse::Opened {
                 session_id, n_ctx, ..
-            })) if n_ctx == self.n_ctx => {
-                self.opened.push((info.peer_id, session_id));
-                Ok(session_id)
-            }
+            })) if n_ctx == self.n_ctx => Ok(session_id),
             Ok(Ok(SessionResponse::Opened { .. })) => {
                 self.p.stats.failure(&info.peer_id);
                 Err("provider granted a different context".into())
@@ -760,20 +837,263 @@ impl Run<'_> {
         futures::future::join_all(futs).await;
     }
 
+    /// Open a session and remember it for the final cleanup.
+    async fn open_tracked(
+        &mut self,
+        info: &RecordInfo,
+        layers: LayerRange,
+    ) -> Result<SessionId, String> {
+        let id = self.open_session(info, layers).await?;
+        self.opened.push((info.peer_id, id));
+        Ok(id)
+    }
+
+    /// Embed `ids` in this run's wire dtype.
+    async fn embed_wire(&self, ids: &[i32]) -> Result<Tensor, HopError> {
+        let x = self
+            .p
+            .head
+            .embed(ids)
+            .await
+            .map_err(|e| HopError::Fatal(e.into()))?;
+        x.convert(self.dtype).ok_or(HopError::Widen)
+    }
+
+    /// Switch this run to f32 hidden states. The sessions were opened for
+    /// f16, so the caller replans and replays.
+    fn widen(&mut self) -> Result<(), PipelineError> {
+        if self.dtype == DType::F32 {
+            return Err(PipelineError::Providers(
+                "a provider keeps rejecting valid f32 hidden states".into(),
+            ));
+        }
+        tracing::info!("a hidden state does not fit in f16; continuing this run in f32");
+        self.dtype = DType::F32;
+        Ok(())
+    }
+
+    /// Run the whole prompt through the chain and return the hidden state
+    /// of its last chunk, as f32.
+    async fn prefill(&mut self, tokens: &[i32]) -> Result<Tensor, PipelineError> {
+        let max_chunk = self.rows_per_request();
+        let mut pos = 0usize;
+        let hops = self.hops.len();
+        if self.p.cfg.pipelined_prefill && hops >= 2 {
+            // About two chunks per hop keeps every hop busy most of the
+            // time without paying for many tiny requests.
+            let chunk = tokens
+                .len()
+                .div_ceil(2 * hops)
+                .max(self.p.cfg.pipeline_min_chunk.max(1) as usize)
+                .min(max_chunk);
+            if tokens.len() > chunk {
+                match self.prefill_pipelined(tokens, chunk).await {
+                    Ok(Prefilled::Done(h)) => return Ok(h),
+                    Ok(Prefilled::Upto(done)) => pos = done,
+                    Err(HopError::Fatal(e)) => return Err(e),
+                    Err(HopError::Replan) => {
+                        self.replan_and_replay(&[]).await?;
+                    }
+                    Err(HopError::Widen) => {
+                        self.widen()?;
+                        self.replan_and_replay(&[]).await?;
+                    }
+                }
+            }
+        }
+        let mut hidden = None;
+        while pos < tokens.len() {
+            let end = (pos + max_chunk).min(tokens.len());
+            hidden = Some(self.step(pos as u32, &tokens[pos..end], tokens).await?);
+            pos = end;
+        }
+        hidden.ok_or_else(|| PipelineError::InvalidParams("empty prompt".into()))
+    }
+
+    /// Prefill with the hops overlapped: in every round each hop that has
+    /// an input runs it, all at once, and then every output moves one hop
+    /// down the chain. Hop 1 is on chunk `c + 1` while hop 2 is on chunk
+    /// `c`, so the prompt takes about `chunks + hops - 1` rounds instead of
+    /// `chunks * hops` calls one after the other.
+    ///
+    /// Each hop still sees its chunks in order, with the same step and
+    /// position checks, and audits run on the same random fraction of
+    /// steps. On any failure the hop is failed over as usual and this
+    /// returns how far the prompt got through the whole chain; chunks that
+    /// earlier hops had already taken beyond that point are sent again,
+    /// which rolls their caches back.
+    async fn prefill_pipelined(
+        &mut self,
+        tokens: &[i32],
+        chunk: usize,
+    ) -> Result<Prefilled, HopError> {
+        let n_hops = self.hops.len();
+        let n_chunks = tokens.len().div_ceil(chunk);
+        let bounds = |c: usize| (c * chunk, ((c + 1) * chunk).min(tokens.len()));
+        // stage[i]: the chunk waiting to enter hop i, with its input.
+        let mut stage: Vec<Option<(usize, Tensor)>> = (0..n_hops).map(|_| None).collect();
+        let mut next_chunk = 0usize;
+        let mut done = 0usize;
+        loop {
+            if next_chunk < n_chunks && stage[0].is_none() {
+                let (a, b) = bounds(next_chunk);
+                stage[0] = Some((next_chunk, self.embed_wire(&tokens[a..b]).await?));
+                next_chunk += 1;
+            }
+            let calls: Vec<(usize, usize, ForwardRequest)> = stage
+                .iter()
+                .enumerate()
+                .filter_map(|(i, st)| {
+                    let (c, x) = st.as_ref()?;
+                    let hop = &self.hops[i];
+                    Some((
+                        i,
+                        *c,
+                        ForwardRequest {
+                            session_id: hop.session,
+                            step: hop.step,
+                            pos: bounds(*c).0 as u32,
+                            tensor: x.clone(),
+                        },
+                    ))
+                })
+                .collect();
+            let results = futures::future::join_all(
+                calls
+                    .iter()
+                    .map(|(i, _, req)| self.call(self.hops[*i].info.peer_id, req.clone())),
+            )
+            .await;
+            // Book every answer first, so each hop's history matches what
+            // its provider holds; then deal with the first failure.
+            let mut outs: Vec<Option<(usize, Tensor)>> = (0..n_hops).map(|_| None).collect();
+            let mut failed: Option<(usize, CallError)> = None;
+            for ((i, c, req), r) in calls.into_iter().zip(results) {
+                let peer = self.hops[i].info.peer_id;
+                match r {
+                    Ok((out, ms)) => {
+                        self.p.stats.success(&peer, ms);
+                        self.record_step(i, req.pos, req.tensor);
+                        outs[i] = Some((c, out));
+                    }
+                    Err(e) => {
+                        if failed.is_none() {
+                            failed = Some((i, e));
+                        } else {
+                            // Left for the one-at-a-time path to meet again.
+                            tracing::info!(%peer, why = %e.why, "provider step failed during pipelined prefill");
+                        }
+                    }
+                }
+            }
+            if let Some((i, e)) = failed {
+                if self.wants_widen(&e) {
+                    return Err(HopError::Widen);
+                }
+                let peer = self.hops[i].info.peer_id;
+                tracing::warn!(%peer, why = %e.why, "provider step failed; failing over");
+                self.p.stats.failure(&peer);
+                self.exclude.insert(peer);
+                self.charge_failover(&e.why)?;
+                self.failover(i).await?;
+                return Ok(Prefilled::Upto(done));
+            }
+            // Audits, in hop order, on the same fraction of steps as ever.
+            for (i, slot) in outs.iter_mut().enumerate() {
+                let Some((c, out)) = slot.take() else {
+                    continue;
+                };
+                let pos = bounds(c).0 as u32;
+                let out = if self.audit_due() {
+                    match self.audit(i, pos, &out).await {
+                        None => out,
+                        Some(AuditOutcome::Replace(better)) => better,
+                        Some(AuditOutcome::Redo) => {
+                            self.charge_failover("unresolved audit mismatch")?;
+                            self.failover(i).await?;
+                            return Ok(Prefilled::Upto(done));
+                        }
+                    }
+                } else {
+                    out
+                };
+                *slot = Some((c, out));
+            }
+            // Move everything one hop down the chain.
+            for i in (0..n_hops).rev() {
+                stage[i] = None;
+                let Some((c, out)) = outs[i].take() else {
+                    continue;
+                };
+                if i + 1 < n_hops {
+                    stage[i + 1] = Some((c, out));
+                } else {
+                    done = bounds(c).1;
+                    if c + 1 == n_chunks {
+                        return out
+                            .convert(DType::F32)
+                            .map(Prefilled::Done)
+                            .ok_or(HopError::Widen);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether this step is audited.
+    fn audit_due(&mut self) -> bool {
+        self.p.cfg.audit_rate > 0.0 && self.rng.next_f64() < self.p.cfg.audit_rate
+    }
+
+    /// Whether a failed call means "this does not fit in f16". The engine
+    /// refuses to answer in f16 when a result would overflow, and the
+    /// provider reports that as a bad request. Nobody is at fault, so the
+    /// run moves to f32 once instead of blaming the provider.
+    fn wants_widen(&self, e: &CallError) -> bool {
+        self.dtype == DType::F16 && e.code == Some(ErrorCode::BadRequest)
+    }
+
+    /// Book a successful step on hop `i`.
+    fn record_step(&mut self, i: usize, pos: u32, input: Tensor) {
+        let hop = &mut self.hops[i];
+        hop.step += 1;
+        // Rows at or after `pos` were rejected (regeneration, speculative
+        // drafts or a restarted prefill): history keeps only accepted rows.
+        truncate_history(&mut hop.history, pos);
+        hop.history.push((pos, input));
+        if let Some(a) = self.auditors[i].as_mut() {
+            a.len = a.len.min(pos);
+        }
+    }
+
     /// Embed `ids` (at `pos`) and run them through the chain. `tokens` is
-    /// every token so far, used to replay after a replan.
+    /// every token so far, used to replay after a replan. Returns f32.
     async fn step(
         &mut self,
         pos: u32,
         ids: &[i32],
         tokens: &[i32],
     ) -> Result<Tensor, PipelineError> {
-        let x = self.p.head.embed(ids).await?;
         loop {
-            match self.run_chain(pos, x.clone()).await {
-                Ok(h) => return Ok(h),
+            let r = match self.embed_wire(ids).await {
+                Ok(x) => self.run_chain(pos, x).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(h) => match h.convert(DType::F32) {
+                    Some(h) => return Ok(h),
+                    None => {
+                        return Err(PipelineError::Providers(
+                            "hidden state cannot be widened".into(),
+                        ));
+                    }
+                },
                 Err(HopError::Fatal(e)) => return Err(e),
                 Err(HopError::Replan) => self.replan_and_replay(&tokens[..pos as usize]).await?,
+                Err(HopError::Widen) => {
+                    self.widen()?;
+                    self.replan_and_replay(&tokens[..pos as usize]).await?;
+                }
             }
         }
     }
@@ -791,8 +1111,9 @@ impl Run<'_> {
             .iter()
             .map(|h| (h.info.peer_id, h.session))
             .collect();
-        for (p, s) in old {
-            self.close_session(p, s).await;
+        futures::future::join_all(old.into_iter().map(|(p, s)| self.close_session(p, s))).await;
+        for a in std::mem::take(&mut self.auditors).into_iter().flatten() {
+            self.close_session(a.info.peer_id, a.session).await;
         }
         self.records = self.p.net.find_records(self.p.cfg.manifest_id).await;
         self.plan_and_open().await?;
@@ -800,32 +1121,48 @@ impl Run<'_> {
         let mut pos = 0usize;
         while pos < done.len() {
             let end = (pos + chunk).min(done.len());
-            let x = self.p.head.embed(&done[pos..end]).await?;
-            match self.run_chain(pos as u32, x).await {
+            let r = match self.embed_wire(&done[pos..end]).await {
+                Ok(x) => self.run_chain(pos as u32, x).await,
+                Err(e) => Err(e),
+            };
+            match r {
                 Ok(_) => pos = end,
                 Err(HopError::Fatal(e)) => return Err(e),
                 Err(HopError::Replan) => return Box::pin(self.replan_and_replay(done)).await,
+                Err(HopError::Widen) => {
+                    self.widen()?;
+                    return Box::pin(self.replan_and_replay(done)).await;
+                }
             }
         }
         Ok(())
     }
 
     /// Send one request to one provider and check the answer.
-    async fn call(&self, peer: PeerId, req: ForwardRequest) -> Result<(Tensor, f64), String> {
+    async fn call(&self, peer: PeerId, req: ForwardRequest) -> Result<(Tensor, f64), CallError> {
         let started = Instant::now();
         let t = self.p.cfg.step_timeout;
+        self.bytes_sent
+            .fetch_add(req.tensor.data().len() as u64, Ordering::Relaxed);
         let r = tokio::time::timeout(t, self.p.net.forward(peer, req.clone())).await;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         match r {
-            Err(_) => Err("timeout".into()),
-            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(CallError::local("timeout")),
+            Ok(Err(e)) => Err(CallError::local(e.to_string())),
             Ok(Ok(resp)) => {
                 if let Err(m) = resp.check_matches(&req) {
-                    return Err(format!("bad response: {m}"));
+                    return Err(CallError::local(format!("bad response: {m}")));
                 }
                 match resp {
-                    ForwardResponse::Ok { tensor, .. } => Ok((tensor, ms)),
-                    ForwardResponse::Error(e) => Err(e.to_string()),
+                    ForwardResponse::Ok { tensor, .. } => {
+                        self.bytes_received
+                            .fetch_add(tensor.data().len() as u64, Ordering::Relaxed);
+                        Ok((tensor, ms))
+                    }
+                    ForwardResponse::Error(e) => Err(CallError {
+                        why: e.to_string(),
+                        code: Some(e.code),
+                    }),
                 }
             }
         }
@@ -844,16 +1181,8 @@ impl Run<'_> {
             match self.call(peer, req).await {
                 Ok((out, ms)) => {
                     self.p.stats.success(&peer, ms);
-                    let hop = &mut self.hops[i];
-                    hop.step += 1;
-                    // Rows at or after `pos` were rejected (regeneration or
-                    // speculative drafts): history keeps only accepted rows.
-                    truncate_history(&mut hop.history, pos);
-                    hop.history.push((pos, x.clone()));
-                    if let Some(a) = self.auditors[i].as_mut() {
-                        a.len = a.len.min(pos);
-                    }
-                    if self.p.cfg.audit_rate > 0.0 && self.rng.next_f64() < self.p.cfg.audit_rate {
+                    self.record_step(i, pos, x.clone());
+                    if self.audit_due() {
                         match self.audit(i, pos, &out).await {
                             None => {}
                             Some(AuditOutcome::Replace(better)) => return Ok(better),
@@ -868,8 +1197,12 @@ impl Run<'_> {
                     }
                     return Ok(out);
                 }
-                Err(why) => {
-                    tracing::warn!(%peer, layers = ?(self.hops[i].info.record.layers.start(), self.hops[i].info.record.layers.end()), %why, "provider step failed; failing over");
+                Err(e) => {
+                    if self.wants_widen(&e) {
+                        return Err(HopError::Widen);
+                    }
+                    let why = e.why;
+                    tracing::warn!(%peer, layers = ?(self.hops[i].layers.start(), self.hops[i].layers.end()), %why, "provider step failed; failing over");
                     self.p.stats.failure(&peer);
                     self.exclude.insert(peer);
                     self.charge_failover(&why)?;
@@ -884,6 +1217,7 @@ impl Run<'_> {
     async fn failover(&mut self, i: usize) -> Result<(), HopError> {
         loop {
             let current = self.hops[i].info.clone();
+            let layers = self.hops[i].layers;
             // An auditor in sync for this hop is the cheapest replacement.
             if let Some(a) = self.auditors[i].take()
                 && !self.exclude.contains(&a.info.peer_id)
@@ -903,14 +1237,15 @@ impl Run<'_> {
             }
             let Some(rep) = route::replacement(
                 &self.records,
-                &current,
+                layers,
+                &current.peer_id,
                 &self.route_request(),
                 &self.p.stats,
                 &self.p.cfg.route,
             ) else {
                 return Err(HopError::Replan);
             };
-            let session = match self.open_session(&rep).await {
+            let session = match self.open_tracked(&rep, layers).await {
                 Ok(s) => s,
                 Err(why) => {
                     tracing::info!(peer = %rep.peer_id, %why, "replacement refused");
@@ -933,7 +1268,8 @@ impl Run<'_> {
                         self.p.stats.success(&rep.peer_id, ms);
                         step += 1;
                     }
-                    Err(why) => {
+                    Err(e) => {
+                        let why = e.why;
                         tracing::info!(peer = %rep.peer_id, %why, "replay failed");
                         self.p.stats.failure(&rep.peer_id);
                         self.exclude.insert(rep.peer_id);
@@ -960,6 +1296,7 @@ impl Run<'_> {
     /// Returns `None` when the audit passed or was inconclusive.
     async fn audit(&mut self, i: usize, pos: u32, primary_out: &Tensor) -> Option<AuditOutcome> {
         let primary = self.hops[i].info.clone();
+        let layers = self.hops[i].layers;
         if self.auditors[i].as_ref().is_some_and(|a| {
             self.exclude.contains(&a.info.peer_id) || self.p.stats.is_distrusted(&a.info.peer_id)
         }) && let Some(a) = self.auditors[i].take()
@@ -969,12 +1306,13 @@ impl Run<'_> {
         if self.auditors[i].is_none() {
             let rep = route::replacement(
                 &self.records,
-                &primary,
+                layers,
+                &primary.peer_id,
                 &self.route_request(),
                 &self.p.stats,
                 &self.p.cfg.route,
             )?;
-            let session = self.open_session(&rep).await.ok()?;
+            let session = self.open_tracked(&rep, layers).await.ok()?;
             self.auditors[i] = Some(Auditor {
                 info: rep,
                 session,
@@ -1001,7 +1339,8 @@ impl Run<'_> {
                         out_a = Some(o);
                     }
                 }
-                Err(why) => {
+                Err(e) => {
+                    let why = e.why;
                     tracing::info!(peer = %a.info.peer_id, %why, "auditor failed");
                     self.p.stats.failure(&a.info.peer_id);
                     self.close_session(a.info.peer_id, a.session).await;
@@ -1077,14 +1416,16 @@ impl Run<'_> {
             n_ctx: self.n_ctx,
             exclude: &ex,
         };
+        let layers = self.hops[i].layers;
         let rep = route::replacement(
             &self.records,
-            primary,
+            layers,
+            &primary.peer_id,
             &req,
             &self.p.stats,
             &self.p.cfg.route,
         )?;
-        let session = self.open_session(&rep).await.ok()?;
+        let session = self.open_tracked(&rep, layers).await.ok()?;
         let history = self.hops[i].history.clone();
         let mut out = None;
         for (step, (p, t)) in (0u64..).zip(history) {
@@ -1101,7 +1442,8 @@ impl Run<'_> {
                         out = Some(o);
                     }
                 }
-                Err(why) => {
+                Err(e) => {
+                    let why = e.why;
                     tracing::info!(peer = %rep.peer_id, %why, "tiebreak provider failed");
                     self.p.stats.failure(&rep.peer_id);
                     break;

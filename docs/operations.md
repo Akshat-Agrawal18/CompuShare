@@ -52,11 +52,23 @@ caps sessions in total and per peer.
 assembled slice file for the engine, so plan for about twice your share of
 the model.
 
+**How many layers.** Without `--layers` or `--blocks`, `provide` serves as
+many layers as fit in memory: 80% of the RAM that is available when it
+starts, minus 512 MiB. Per layer it counts the weights and the KV cache of
+two sessions of `n_ctx_max` tokens, and it prints what it decided. Set
+`[provider] memory_budget_mib` to give it a different budget; do this when
+the engine uses a GPU (the estimate reads system RAM, not VRAM) or when the
+machine is shared. Ranges of different providers may overlap and need not
+line up.
+
 **Bandwidth.** Each generated token sends one hidden state in and one out
-per session: `n_embd` values, 4 bytes each as f32 (16 KiB for an 8B Llama)
-or 2 bytes as f16. A prompt sends one row per prompt token. Latency matters
-more than throughput: every token makes a round trip from the consumer to
-each provider in the chain.
+per session: `n_embd` values, 2 bytes each as f16 (8 KiB for an 8B Llama),
+or 4 bytes with `[consumer] wire_dtype = "f32"`. A prompt sends one row
+per prompt token to every provider in the chain, so a 2,000-token prompt
+for an 8B model uploads about 16 MiB per provider. For a generated token,
+latency matters more than throughput: every token makes a round trip from
+the consumer to each provider in the chain. `compushare chat --verbose`
+prints the time to the first token, tokens per second and the bytes sent.
 
 **GPU.** `cs-engine` uses a ggml GPU backend when it was built with one and
 finds a device, and falls back to the CPU. Release archives ship the CPU

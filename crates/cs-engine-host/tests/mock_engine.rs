@@ -145,6 +145,28 @@ async fn blocks_forward_and_sessions() {
 }
 
 #[tokio::test]
+async fn sessions_over_part_of_the_loaded_layers() {
+    let m = model_file();
+    // Layers 2..5 are loaded; session 1 covers all three.
+    let mut e = blocks_engine(None, &m).await;
+    // Outside the loaded range, or empty: refused before the engine is asked.
+    for (a, b) in [(1, 3), (4, 6), (3, 3), (4, 2)] {
+        assert!(matches!(
+            e.open_session_range([2; 16], 8, a, b).await,
+            Err(EngineError::InvalidRequest(_))
+        ));
+    }
+    e.open_session_range([2; 16], 8, 3, 4).await.unwrap();
+    // The mock adds one per layer run.
+    let whole = e.forward([1; 16], 0, &hidden(1)).await.unwrap();
+    let part = e.forward([2; 16], 0, &hidden(1)).await.unwrap();
+    assert_eq!(whole.to_f32()[0], 3.5);
+    assert_eq!(part.to_f32()[0], 1.5);
+    // The engine is still healthy.
+    e.hello().await.unwrap();
+}
+
+#[tokio::test]
 async fn forward_batch_per_entry_results() {
     use cs_engine_host::BatchEntry;
     let m = model_file();

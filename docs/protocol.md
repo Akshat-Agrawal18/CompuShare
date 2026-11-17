@@ -157,6 +157,16 @@ must reject forward or close calls for that session from any other peer.
 A provider refuses `Open` with `UNSUPPORTED` for a `dtype` its engine does
 not accept.
 
+`layers` may be the provider's whole served range or any contiguous part of
+it. The session then runs only those layers, and its inputs and outputs are
+the hidden states before `layers.start` and after `layers.end - 1`. A range
+that reaches outside the served one is refused with `NOT_FOUND`. A provider
+whose engine cannot run part of its range refuses with `UNSUPPORTED`.
+
+Consumers send f16 hidden states by default and f32 on request. When a
+result does not fit in f16 the provider answers the forward with
+`BAD_REQUEST`; the consumer then opens f32 sessions and replays.
+
 ## 7. `/compushare/2/forward`
 
 ```
