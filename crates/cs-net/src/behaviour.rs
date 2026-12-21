@@ -6,6 +6,7 @@ use std::time::Duration;
 use cs_proto::announce::{AnnounceRequest, AnnounceResponse};
 use cs_proto::chunk::{ChunkRequest, ChunkResponse};
 use cs_proto::forward::{ForwardRequest, ForwardResponse};
+use cs_proto::relay::{RelayRequest, RelayResponse};
 use cs_proto::session::{SessionRequest, SessionResponse};
 use libp2p::core::upgrade::Version;
 use libp2p::kad::store::{MemoryStore, MemoryStoreConfig};
@@ -51,6 +52,7 @@ pub(crate) struct Behaviour {
     // delivered before the auth response is.
     pub session: Gated<Rr<SessionRequest, SessionResponse>>,
     pub forward: Gated<Rr<ForwardRequest, ForwardResponse>>,
+    pub relay: Gated<Rr<RelayRequest, RelayResponse>>,
     pub chunk: Gated<Rr<ChunkRequest, ChunkResponse>>,
     pub announce: Gated<Rr<AnnounceRequest, AnnounceResponse>>,
     pub auth: Rr<AuthRequest, AuthResponse>,
@@ -157,6 +159,7 @@ impl Behaviour {
                 rr_behaviour(cs_proto::forward::PROTOCOL, t.forward, 256),
                 open,
             ),
+            relay: Gated::new(rr_behaviour(cs_proto::relay::PROTOCOL, t.relay, 256), open),
             chunk: Gated::new(rr_behaviour(cs_proto::chunk::PROTOCOL, t.chunk, 64), open),
             announce: Gated::new(
                 rr_behaviour(cs_proto::announce::PROTOCOL, t.announce, 32),

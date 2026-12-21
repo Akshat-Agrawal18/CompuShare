@@ -31,6 +31,10 @@ pub enum ErrorCode {
     Timeout = 10,
     /// The session or record has expired.
     Expired = 11,
+    /// A relayed step did not get its input from the previous hop, or was
+    /// withdrawn. Not this provider's fault: retry over
+    /// `/compushare/2/forward`.
+    Relay = 12,
 }
 
 impl ErrorCode {
@@ -49,6 +53,7 @@ impl ErrorCode {
             9 => RateLimited,
             10 => Timeout,
             11 => Expired,
+            12 => Relay,
             _ => return None,
         })
     }

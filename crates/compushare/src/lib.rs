@@ -1,6 +1,7 @@
 //! The `compushare` command line.
 
 pub mod api;
+pub mod capacity;
 pub mod config;
 pub mod models;
 pub mod node;
@@ -133,7 +134,8 @@ pub enum Cmd {
         /// Layers to serve, e.g. 0..16 (default: placed automatically).
         #[arg(long, value_parser = node::parse_layers)]
         layers: Option<cs_proto::LayerRange>,
-        /// Number of layers when placing automatically (default: all).
+        /// Number of layers when placing automatically (default: as many
+        /// as fit in this machine's free memory).
         #[arg(long)]
         blocks: Option<u32>,
         /// Join a private swarm with this invite first.
@@ -550,6 +552,25 @@ async fn chat(
                         sum.audits,
                         sum.audit_mismatches
                     );
+                    let secs = sum.decode_ms / 1000.0;
+                    eprintln!(
+                        "[first token after {:.2} s, then {:.1} tokens/s; hidden states as {}, {} KiB sent, {} KiB received]",
+                        sum.prefill_ms / 1000.0,
+                        if secs > 0.0 {
+                            f64::from(sum.completion_tokens.saturating_sub(1)) / secs
+                        } else {
+                            0.0
+                        },
+                        sum.wire_dtype,
+                        sum.bytes_sent / 1024,
+                        sum.bytes_received / 1024
+                    );
+                    if sum.relayed_steps > 0 || sum.relay_fallbacks > 0 {
+                        eprintln!(
+                            "[direct forwarding: {} steps provider to provider, {} fell back to hop by hop]",
+                            sum.relayed_steps, sum.relay_fallbacks
+                        );
+                    }
                     if sum.draft_proposed > 0 {
                         eprintln!(
                             "[speculative: {} of {} draft tokens accepted ({:.0}%)]",

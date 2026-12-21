@@ -38,6 +38,7 @@ subtle.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 zeroize.workspace = true
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 tempfile.workspace = true

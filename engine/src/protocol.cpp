@@ -278,6 +278,18 @@ ParseResult parse_request(uint16_t type, std::span<const uint8_t> payload) {
             return Request{q};
         }
 
+        case MsgType::OpenSessionRange: {
+            OpenSessionRangeReq q;
+            if (!read_session(r, q.session) || !r.get(q.n_ctx) || !r.get(q.layer_start) ||
+                !r.get(q.layer_end))
+                return bad("OPEN_SESSION_RANGE: truncated");
+            if (!r.at_end()) return trailing();
+            if (q.n_ctx == 0) return bad("OPEN_SESSION_RANGE: n_ctx must be >= 1");
+            if (q.layer_start >= q.layer_end)
+                return bad("OPEN_SESSION_RANGE: layer_start must be < layer_end");
+            return Request{q};
+        }
+
         case MsgType::Forward: {
             ForwardReq q;
             if (!read_session(r, q.session) || !r.get(q.pos)) return bad("FORWARD: truncated");

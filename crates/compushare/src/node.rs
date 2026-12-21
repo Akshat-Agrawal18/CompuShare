@@ -22,7 +22,7 @@ use cs_node::stats::LocalStats;
 use cs_proto::{LayerRange, ManifestId};
 
 use crate::config::{Config, Paths};
-use crate::{models, swarm};
+use crate::{capacity, models, swarm};
 
 /// How often a provider re-signs and republishes its record.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(120);
@@ -317,6 +317,7 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
     slot.set_chunks(chunks.clone());
     let rt = start_network(paths, &mut cfg, &opts.net, slot.clone()).await?;
     let net = rt.net;
+    let mut kv_budget_mib = cfg.provider.kv_budget_mib;
     let range = match opts.layers {
         Some(r) => {
             if r.end() > m.arch.n_layer {
@@ -341,10 +342,46 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
                 .into_iter()
                 .map(|r| r.record)
                 .collect();
-            let blocks = opts
-                .blocks
-                .unwrap_or(m.arch.n_layer)
-                .clamp(1, m.arch.n_layer);
+            let blocks = match opts.blocks {
+                Some(b) => b.clamp(1, m.arch.n_layer),
+                None => match capacity::memory_budget(cfg.provider.memory_budget_mib) {
+                    Some(budget) => {
+                        let fit = capacity::fit(&m, cfg.provider.n_ctx_max, budget);
+                        if fit.blocks == 0 {
+                            bail!(
+                                "not enough memory to serve even one layer of {}: one layer \
+                                 needs about {} and {} can be used. Free some memory, lower \
+                                 [provider] n_ctx_max, or set [provider] memory_budget_mib.",
+                                m.name,
+                                capacity::human(
+                                    fit.weights_per_block
+                                        + capacity::RESERVED_SESSIONS * fit.kv_per_block_session
+                                ),
+                                capacity::human(budget)
+                            );
+                        }
+                        // Sessions cannot outgrow what the weights leave.
+                        let room = fit.kv_room(budget, fit.blocks) / (1024 * 1024);
+                        kv_budget_mib = kv_budget_mib.min(room.max(1));
+                        println!(
+                            "Memory budget {}: {} of {} layers fit ({} a layer).",
+                            capacity::human(budget),
+                            fit.blocks,
+                            m.arch.n_layer,
+                            capacity::human(fit.weights_per_block)
+                        );
+                        fit.blocks
+                    }
+                    None => {
+                        println!(
+                            "Cannot tell how much memory is free; serving all {} layers. \
+                             Use --blocks to serve fewer.",
+                            m.arch.n_layer
+                        );
+                        m.arch.n_layer
+                    }
+                },
+            };
             choose_range(m.arch.n_layer, blocks, &recs).context("cannot choose a layer range")?
         }
     };
@@ -367,7 +404,7 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
         slice,
         pc.n_ctx_max,
         pc.max_sessions,
-        pc.kv_budget_mib.saturating_mul(1024 * 1024),
+        kv_budget_mib.saturating_mul(1024 * 1024),
     )
     .await?;
     check_shape(engine.model_info(), &m)?;
@@ -383,6 +420,9 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
         ProviderService::new(pcfg, Arc::new(blocks), Some(chunks))
             .map_err(|e| anyhow::anyhow!(e))?,
     );
+    // Hand-offs to the next provider of a route go over this node's own
+    // network connection.
+    svc.set_relay_link(Arc::new(net.clone()));
     slot.set(svc.clone());
     let key = swarm::node_key(paths)?;
     tokio::spawn(run_evictor(svc.clone()));
@@ -493,6 +533,13 @@ pub async fn consumer(
         .clamp(0.0, 1.0);
     pc.audit_tolerance = cfg.consumer.audit_tolerance;
     pc.max_context = max_ctx;
+    pc.wire_dtype = match cfg.consumer.wire_dtype.as_str() {
+        "f16" => cs_proto::DType::F16,
+        "f32" => cs_proto::DType::F32,
+        other => bail!("[consumer] wire_dtype must be \"f16\" or \"f32\", not {other:?}"),
+    };
+    pc.pipelined_prefill = cfg.consumer.pipelined_prefill;
+    pc.direct_forwarding = cfg.consumer.direct_forwarding;
     let transport: Arc<dyn Transport> = Arc::new(net.clone());
     let head: Arc<dyn HeadEngine> = Arc::new(head);
     let mut pipeline = Pipeline::new(head.clone(), transport, stats.clone(), pc);

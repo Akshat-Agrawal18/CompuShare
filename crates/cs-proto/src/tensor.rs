@@ -185,10 +185,77 @@ impl Tensor {
         }
     }
 
+    /// The same values as `dtype`. Widening to f32 is exact and always
+    /// works. Narrowing to f16 rounds to nearest even and returns `None`
+    /// when a value is too large for f16 (it would become infinite), so
+    /// the caller can fall back to f32 instead of sending a wrong value.
+    pub fn convert(&self, dtype: DType) -> Option<Tensor> {
+        if dtype == self.dtype {
+            return Some(self.clone());
+        }
+        let mut data = Vec::with_capacity(self.data.len() / self.dtype.size() * dtype.size());
+        match dtype {
+            DType::F32 => {
+                for v in self.to_f32() {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            DType::F16 => {
+                for c in self.data.chunks_exact(4) {
+                    let h = f32_to_f16(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    if h & 0x7c00 == 0x7c00 {
+                        return None;
+                    }
+                    data.extend_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        Some(Tensor {
+            dtype,
+            n_tokens: self.n_tokens,
+            n_embd: self.n_embd,
+            data,
+        })
+    }
+
     /// Encoded size in bytes on the CompuShare wire.
     pub fn encoded_len(&self) -> usize {
         1 + 4 + 4 + 4 + self.data.len()
     }
+}
+
+/// Convert f32 to IEEE binary16 bits, rounding to nearest even. Values
+/// beyond the f16 range become infinity; NaN stays NaN.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // Subnormal in f16, or zero.
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32; // 14..=24
+        let half = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let mid = 1u32 << (shift - 1);
+        let up = rem > mid || (rem == mid && half & 1 == 1);
+        return sign | (half as u16 + u16::from(up));
+    }
+    let half = ((e as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1fff;
+    let up = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
+    // A carry out of the mantissa bumps the exponent, up to infinity.
+    sign | (half as u16 + u16::from(up))
 }
 
 /// Convert IEEE binary16 bits to f32.
@@ -240,6 +307,51 @@ impl Decode for Tensor {
             return Err(TensorError::Length.into());
         }
         Ok(Tensor::new(dtype, n_tokens, n_embd, data.to_vec())?)
+    }
+}
+
+#[cfg(test)]
+mod f16_tests {
+    use super::*;
+
+    #[test]
+    fn f16_round_trips_every_finite_value() {
+        for h in 0..=u16::MAX {
+            if h & 0x7c00 == 0x7c00 {
+                continue;
+            }
+            assert_eq!(f32_to_f16(f16_to_f32(h)), h, "{h:#06x}");
+        }
+    }
+
+    #[test]
+    fn f16_rounds_to_nearest_even_and_overflows_to_infinity() {
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        // Halfway between 1.0 and the next f16: ties to even (down).
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3c00);
+        // Halfway between the next two: ties to even (up).
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(f32_to_f16(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16(1e9), 0x7c00);
+        assert_eq!(f32_to_f16(-1e9), 0xfc00);
+        assert_eq!(f32_to_f16(1e-10), 0);
+        // Smallest f16 subnormal.
+        assert_eq!(f32_to_f16(5.960_464_5e-8), 1);
+    }
+
+    #[test]
+    fn convert_narrows_widens_and_refuses_overflow() {
+        let t = Tensor::from_f32(1, 3, &[0.5, -1234.0, 3.0]).unwrap_or_else(|e| panic!("{e}"));
+        let h = t.convert(DType::F16).unwrap_or_else(|| panic!("fits"));
+        assert_eq!(h.dtype(), DType::F16);
+        assert_eq!(h.data().len(), 6);
+        assert_eq!(h.to_f32(), vec![0.5, -1234.0, 3.0]);
+        let back = h.convert(DType::F32).unwrap_or_else(|| panic!("widens"));
+        assert_eq!(back, t);
+        let big = Tensor::from_f32(1, 1, &[70000.0]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(big.convert(DType::F16).is_none());
     }
 }
 

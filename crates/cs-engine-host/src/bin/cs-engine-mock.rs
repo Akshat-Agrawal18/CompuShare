@@ -44,7 +44,7 @@ struct State {
     max_frame: u32,
     fault: Fault,
     loaded: Option<(LoadMode, u32, u32, u64)>, // mode, n_ctx_max, max_sessions, kv budget
-    sessions: HashMap<[u8; 16], (u32, u32)>,   // n_ctx, len
+    sessions: HashMap<[u8; 16], (u32, u32, u32)>, // n_ctx, len, layers run
     served: u64,
 }
 
@@ -105,20 +105,13 @@ fn forward_one(
     pos: u32,
     tensor: &Tensor,
 ) -> Result<Tensor, Response> {
-    let nb = match st.loaded {
-        Some((
-            LoadMode::Blocks {
-                layer_start,
-                layer_end,
-            },
-            ..,
-        )) => layer_end - layer_start,
-        _ => return Err(err(EngineErrorCode::BadState, "not loaded in blocks mode")),
-    };
+    if !matches!(st.loaded, Some((LoadMode::Blocks { .. }, ..))) {
+        return Err(err(EngineErrorCode::BadState, "not loaded in blocks mode"));
+    }
     if tensor.n_embd() != N_EMBD {
         return Err(err(EngineErrorCode::BadArg, "n_embd"));
     }
-    let Some((n_ctx, len)) = st.sessions.get_mut(&id) else {
+    let Some((n_ctx, len, nb)) = st.sessions.get_mut(&id) else {
         return Err(err(EngineErrorCode::BadState, "unknown session"));
     };
     if pos > *len {
@@ -129,7 +122,7 @@ fn forward_one(
         return Err(err(EngineErrorCode::Budget, "context full"));
     }
     *len = end;
-    Ok(add_scalar(tensor, nb as f32))
+    Ok(add_scalar(tensor, *nb as f32))
 }
 
 fn handle(st: &mut State, req: Request) -> Response {
@@ -226,12 +219,34 @@ fn handle(st: &mut State, req: Request) -> Response {
                 Err(_) => err(EngineErrorCode::Internal, "embed"),
             }
         }
-        Request::OpenSession { id, n_ctx } => {
+        Request::OpenSession { .. } | Request::OpenSessionRange { .. } => {
+            let (id, n_ctx, range) = match req {
+                Request::OpenSession { id, n_ctx } => (id, n_ctx, None),
+                Request::OpenSessionRange {
+                    id,
+                    n_ctx,
+                    layer_start,
+                    layer_end,
+                } => (id, n_ctx, Some((layer_start, layer_end))),
+                _ => return err(EngineErrorCode::Internal, "unreachable"),
+            };
             let Some((_, n_ctx_max, max_sessions, _)) = st.loaded else {
                 return err(EngineErrorCode::BadState, "not loaded");
             };
-            if blocks(st).is_none() {
+            let Some((
+                LoadMode::Blocks {
+                    layer_start,
+                    layer_end,
+                },
+                ..,
+            )) = st.loaded
+            else {
                 return err(EngineErrorCode::NotSupported, "not blocks mode");
+            };
+            let loaded = (layer_start, layer_end);
+            let (a, b) = range.unwrap_or(loaded);
+            if a >= b || a < loaded.0 || b > loaded.1 {
+                return err(EngineErrorCode::BadArg, "layers outside the loaded range");
             }
             if n_ctx == 0 || n_ctx > n_ctx_max {
                 return err(EngineErrorCode::BadArg, "n_ctx");
@@ -242,7 +257,7 @@ fn handle(st: &mut State, req: Request) -> Response {
             if st.sessions.len() as u32 >= max_sessions {
                 return err(EngineErrorCode::Budget, "too many sessions");
             }
-            st.sessions.insert(id, (n_ctx, 0));
+            st.sessions.insert(id, (n_ctx, 0, b - a));
             Response::Ok
         }
         Request::Forward { id, pos, tensor } => {
@@ -337,7 +352,7 @@ fn handle(st: &mut State, req: Request) -> Response {
             kv_bytes_used: st
                 .sessions
                 .values()
-                .map(|(_, l)| u64::from(*l) * 1024)
+                .map(|(_, l, _)| u64::from(*l) * 1024)
                 .sum(),
             kv_bytes_budget: st.loaded.map_or(0, |l| l.3),
             requests_served: st.served,

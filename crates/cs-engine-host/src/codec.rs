@@ -72,6 +72,8 @@ pub enum MsgType {
     ForwardBatch = 23,
     /// engine -> host
     TensorBatch = 24,
+    /// host -> engine
+    OpenSessionRange = 25,
     /// engine -> host
     Error = 255,
 }
@@ -102,6 +104,7 @@ impl MsgType {
             21 => Shutdown,
             23 => ForwardBatch,
             24 => TensorBatch,
+            25 => OpenSessionRange,
             255 => Error,
             _ => return None,
         })
@@ -299,6 +302,17 @@ pub enum Request {
         id: [u8; 16],
         /// Context to reserve.
         n_ctx: u32,
+    },
+    /// OPEN_SESSION_RANGE: a session over part of the loaded layers.
+    OpenSessionRange {
+        /// Host-chosen id.
+        id: [u8; 16],
+        /// Context to reserve.
+        n_ctx: u32,
+        /// First model layer the session runs.
+        layer_start: u32,
+        /// One past the last.
+        layer_end: u32,
     },
     /// FORWARD.
     Forward {
@@ -533,6 +547,7 @@ impl Request {
             Request::Detokenize(_) => MsgType::Detokenize,
             Request::Embed(_) => MsgType::Embed,
             Request::OpenSession { .. } => MsgType::OpenSession,
+            Request::OpenSessionRange { .. } => MsgType::OpenSessionRange,
             Request::Forward { .. } => MsgType::Forward,
             Request::ForwardBatch(_) => MsgType::ForwardBatch,
             Request::Logits { .. } => MsgType::Logits,
@@ -553,9 +568,10 @@ impl Request {
             Request::ForwardBatch(_) => MsgType::TensorBatch,
             Request::Logits { .. } => MsgType::LogitsOk,
             Request::Stats => MsgType::StatsOk,
-            Request::OpenSession { .. } | Request::CloseSession(_) | Request::Shutdown => {
-                MsgType::Ok
-            }
+            Request::OpenSession { .. }
+            | Request::OpenSessionRange { .. }
+            | Request::CloseSession(_)
+            | Request::Shutdown => MsgType::Ok,
         }
     }
 
@@ -591,6 +607,14 @@ impl Request {
             Request::Detokenize(ids) | Request::Embed(ids) => put_ids(&mut w, ids),
             Request::OpenSession { id, n_ctx } => {
                 w.raw(id).u32(*n_ctx);
+            }
+            Request::OpenSessionRange {
+                id,
+                n_ctx,
+                layer_start,
+                layer_end,
+            } => {
+                w.raw(id).u32(*n_ctx).u32(*layer_start).u32(*layer_end);
             }
             Request::Forward { id, pos, tensor } => {
                 w.raw(id).u32(*pos);
@@ -671,6 +695,12 @@ impl Request {
             MsgType::OpenSession => Request::OpenSession {
                 id: r.array()?,
                 n_ctx: r.u32()?,
+            },
+            MsgType::OpenSessionRange => Request::OpenSessionRange {
+                id: r.array()?,
+                n_ctx: r.u32()?,
+                layer_start: r.u32()?,
+                layer_end: r.u32()?,
             },
             MsgType::Forward => Request::Forward {
                 id: r.array()?,

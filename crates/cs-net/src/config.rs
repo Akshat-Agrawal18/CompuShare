@@ -59,6 +59,8 @@ pub struct RateLimits {
     pub session: Rate,
     /// `/compushare/2/forward`.
     pub forward: Rate,
+    /// `/compushare/2/relay` (steps, hand-offs and cancels together).
+    pub relay: Rate,
     /// `/compushare/2/chunk`.
     pub chunk: Rate,
     /// Bytes of model data served to one peer over `/compushare/2/chunk`.
@@ -73,6 +75,9 @@ impl Default for RateLimits {
             auth: Rate::new(1.0, 5.0),
             session: Rate::new(5.0, 20.0),
             forward: Rate::new(200.0, 400.0),
+            // A relayed step costs a step and a cancel at most from the
+            // consumer, and one hand-off from the previous provider.
+            relay: Rate::new(400.0, 800.0),
             chunk: Rate::new(200.0, 400.0),
             // 64 MiB/s with a 256 MiB burst per peer.
             chunk_bytes: Rate::new(64.0 * 1024.0 * 1024.0, 256.0 * 1024.0 * 1024.0),
@@ -105,6 +110,9 @@ pub struct NetTimeouts {
     pub session: Duration,
     /// One forward step (prefill of a long prompt on a CPU can be slow).
     pub forward: Duration,
+    /// One relayed step: it waits for every hop before it, so it may take
+    /// several forward steps' time.
+    pub relay: Duration,
     /// One chunk.
     pub chunk: Duration,
     /// Announce query or push.
@@ -123,6 +131,7 @@ impl Default for NetTimeouts {
             auth: Duration::from_secs(10),
             session: Duration::from_secs(30),
             forward: Duration::from_secs(120),
+            relay: Duration::from_secs(600),
             chunk: Duration::from_secs(60),
             announce: Duration::from_secs(10),
             kad_query: Duration::from_secs(15),

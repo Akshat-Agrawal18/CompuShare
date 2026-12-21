@@ -1,6 +1,11 @@
-//! Route planning: a chain of providers whose ranges tile `0..n_layer`.
+//! Route planning: a chain of providers whose ranges cover `0..n_layer`.
 //!
-//! The planner runs a beam search over layer boundaries. A hop's cost is its
+//! A hop may use any contiguous part of the range a provider serves, so
+//! providers whose ranges overlap still form a chain: the planner decides
+//! where one hands over to the next. Hand-overs happen only where some
+//! provider's range starts or ends.
+//!
+//! The planner runs a beam search over those boundaries. A hop's cost is its
 //! expected step latency from this node's own measurements (or, for unknown
 //! peers, a default derived from the advertised throughput but never below
 //! the median measured latency, so a throughput claim alone cannot win a
@@ -12,7 +17,7 @@
 use std::collections::HashSet;
 
 use cs_net::{PeerId, RecordInfo};
-use cs_proto::ManifestId;
+use cs_proto::{LayerRange, ManifestId};
 
 use crate::stats::LocalStats;
 
@@ -106,10 +111,20 @@ pub fn usable(r: &RecordInfo, req: &RouteRequest<'_>, stats: &LocalStats) -> boo
         && !stats.is_distrusted(&r.peer_id)
 }
 
+/// One hop of a planned route: a provider and the layers it runs for this
+/// route, which lie inside the range it serves.
+#[derive(Debug, Clone)]
+pub struct PlannedHop {
+    /// The provider.
+    pub info: RecordInfo,
+    /// Layers this hop runs.
+    pub layers: LayerRange,
+}
+
 #[derive(Clone)]
 struct Partial {
     cost: f64,
-    hops: Vec<usize>,
+    hops: Vec<(usize, u32)>,
     prefixes: HashSet<String>,
     peers: HashSet<PeerId>,
 }
@@ -120,7 +135,7 @@ pub fn plan(
     req: &RouteRequest<'_>,
     stats: &LocalStats,
     cfg: &RouteConfig,
-) -> Option<Vec<RecordInfo>> {
+) -> Option<Vec<PlannedHop>> {
     let n = req.n_layer as usize;
     if n == 0 {
         return None;
@@ -132,6 +147,15 @@ pub fn plan(
         .filter(|(_, r)| usable(r, req, stats))
         .map(|(i, r)| (i, hop_cost(r, stats, cfg, floor)))
         .collect();
+    // Layers where a hop may start or end.
+    let mut bound = vec![false; n + 1];
+    bound[0] = true;
+    bound[n] = true;
+    for (i, _) in &cand {
+        let l = &records[*i].record.layers;
+        bound[l.start() as usize] = true;
+        bound[l.end() as usize] = true;
+    }
     let mut beams: Vec<Vec<Partial>> = vec![Vec::new(); n + 1];
     beams[0].push(Partial {
         cost: 0.0,
@@ -141,10 +165,17 @@ pub fn plan(
     });
     for b in 0..n {
         let here = std::mem::take(&mut beams[b]);
+        if here.is_empty() {
+            continue;
+        }
         for p in &here {
             for (i, c) in &cand {
                 let r = &records[*i];
-                if r.record.layers.start() as usize != b {
+                let (start, end) = (
+                    r.record.layers.start() as usize,
+                    r.record.layers.end() as usize,
+                );
+                if start > b || end <= b {
                     continue;
                 }
                 let mut cost = p.cost + c;
@@ -158,30 +189,41 @@ pub fn plan(
                     // gives no diversity.
                     cost += cfg.same_prefix_penalty_ms;
                 }
-                let mut np = p.clone();
-                np.cost = cost;
-                np.hops.push(*i);
-                if let Some(pre) = &r.ip_prefix {
-                    np.prefixes.insert(pre.clone());
+                for e in (b + 1..=end).filter(|e| bound[*e]) {
+                    let mut np = p.clone();
+                    np.cost = cost;
+                    np.hops.push((*i, e as u32));
+                    if let Some(pre) = &r.ip_prefix {
+                        np.prefixes.insert(pre.clone());
+                    }
+                    np.peers.insert(r.peer_id);
+                    let slot = &mut beams[e];
+                    slot.push(np);
+                    slot.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+                    slot.truncate(cfg.beam.max(1));
                 }
-                np.peers.insert(r.peer_id);
-                let end = r.record.layers.end() as usize;
-                let slot = &mut beams[end];
-                slot.push(np);
-                slot.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-                slot.truncate(cfg.beam.max(1));
             }
         }
     }
-    beams[n]
-        .first()
-        .map(|p| p.hops.iter().map(|i| records[*i].clone()).collect())
+    let best = beams[n].first()?;
+    let mut start = 0u32;
+    let mut out = Vec::with_capacity(best.hops.len());
+    for (i, end) in &best.hops {
+        out.push(PlannedHop {
+            info: records[*i].clone(),
+            layers: LayerRange::new(start, *end)?,
+        });
+        start = *end;
+    }
+    Some(out)
 }
 
-/// The best replacement for one hop: same range, not excluded.
+/// The best replacement for one hop: another peer whose range contains
+/// `layers`, not excluded.
 pub fn replacement(
     records: &[RecordInfo],
-    hop: &RecordInfo,
+    layers: LayerRange,
+    current: &PeerId,
     req: &RouteRequest<'_>,
     stats: &LocalStats,
     cfg: &RouteConfig,
@@ -190,9 +232,7 @@ pub fn replacement(
     records
         .iter()
         .filter(|r| {
-            r.record.layers == hop.record.layers
-                && r.peer_id != hop.peer_id
-                && usable(r, req, stats)
+            r.record.layers.covers(&layers) && r.peer_id != *current && usable(r, req, stats)
         })
         .min_by(|a, b| hop_cost(a, stats, cfg, floor).total_cmp(&hop_cost(b, stats, cfg, floor)))
         .cloned()
@@ -234,9 +274,9 @@ mod tests {
         }
     }
 
-    fn ranges(v: &[RecordInfo]) -> Vec<(u32, u32)> {
+    fn ranges(v: &[PlannedHop]) -> Vec<(u32, u32)> {
         v.iter()
-            .map(|r| (r.record.layers.start(), r.record.layers.end()))
+            .map(|h| (h.layers.start(), h.layers.end()))
             .collect()
     }
 
@@ -271,7 +311,7 @@ mod tests {
         let mut ex = HashSet::new();
         ex.insert(recs[1].peer_id);
         let p = plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap();
-        assert_eq!(p[1].peer_id, recs[2].peer_id);
+        assert_eq!(p[1].info.peer_id, recs[2].peer_id);
         s.distrust(&recs[2].peer_id);
         assert!(plan(&recs, &req(&ex), &s, &RouteConfig::default()).is_none());
         // Context too large for the providers.
@@ -287,7 +327,7 @@ mod tests {
         let s = LocalStats::in_memory();
         let recs = vec![info(0, 4, "a"), info(4, 8, "a"), info(4, 8, "b")];
         let p = plan(&recs, &req(&ex), &s, &RouteConfig::default()).unwrap();
-        assert_eq!(p[1].ip_prefix.as_deref(), Some("b"));
+        assert_eq!(p[1].info.ip_prefix.as_deref(), Some("b"));
     }
 
     #[test]
@@ -311,8 +351,16 @@ mod tests {
         let floor = unknown_floor_ms(&recs, &s, &cfg);
         assert!((floor - 100.0).abs() < 1e-6);
         let p = plan(&recs, &req(&ex), &s, &cfg).unwrap();
-        assert_eq!(p[0].peer_id, recs[0].peer_id);
-        let r = replacement(&recs, &recs[1], &req(&ex), &s, &cfg).unwrap();
+        assert_eq!(p[0].info.peer_id, recs[0].peer_id);
+        let r = replacement(
+            &recs,
+            recs[1].record.layers,
+            &recs[1].peer_id,
+            &req(&ex),
+            &s,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(r.peer_id, recs[0].peer_id);
     }
 
@@ -320,8 +368,68 @@ mod tests {
     fn replacement_same_range() {
         let ex = HashSet::new();
         let s = LocalStats::in_memory();
-        let recs = vec![info(0, 4, "a"), info(0, 4, "b"), info(0, 8, "c")];
-        let r = replacement(&recs, &recs[0], &req(&ex), &s, &RouteConfig::default()).unwrap();
+        let recs = vec![info(0, 4, "a"), info(0, 4, "b"), info(4, 8, "c")];
+        let r = replacement(
+            &recs,
+            recs[0].record.layers,
+            &recs[0].peer_id,
+            &req(&ex),
+            &s,
+            &RouteConfig::default(),
+        )
+        .unwrap();
         assert_eq!(r.peer_id, recs[1].peer_id);
+    }
+
+    #[test]
+    fn replacement_may_serve_a_wider_range() {
+        let ex = HashSet::new();
+        let s = LocalStats::in_memory();
+        let recs = vec![info(2, 4, "a"), info(0, 8, "b"), info(3, 8, "c")];
+        let r = replacement(
+            &recs,
+            recs[0].record.layers,
+            &recs[0].peer_id,
+            &req(&ex),
+            &s,
+            &RouteConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(r.peer_id, recs[1].peer_id);
+    }
+
+    #[test]
+    fn overlapping_ranges_form_a_chain() {
+        let ex = HashSet::new();
+        let s = LocalStats::in_memory();
+        let cfg = RouteConfig::default();
+        // No two of these abut, but together they cover 0..8.
+        let recs = vec![info(0, 5, "a"), info(3, 8, "b")];
+        let p = plan(&recs, &req(&ex), &s, &cfg).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].layers.start(), 0);
+        assert_eq!(p[0].layers.end(), p[1].layers.start());
+        assert_eq!(p[1].layers.end(), 8);
+        for h in &p {
+            assert!(h.info.record.layers.covers(&h.layers));
+        }
+        // Three staggered providers; the middle one is needed.
+        let recs = vec![info(0, 3, "a"), info(2, 6, "b"), info(5, 8, "c")];
+        let p = plan(&recs, &req(&ex), &s, &cfg).unwrap();
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].layers.start(), 0);
+        assert_eq!(p[2].layers.end(), 8);
+        for w in p.windows(2) {
+            assert_eq!(w[0].layers.end(), w[1].layers.start());
+        }
+        // A real gap is still no route.
+        let recs = vec![info(0, 3, "a"), info(4, 8, "b")];
+        assert!(plan(&recs, &req(&ex), &s, &cfg).is_none());
+        // A slow peer in the middle is routed around when the others overlap.
+        let recs = vec![info(0, 5, "a"), info(2, 6, "b"), info(4, 8, "c")];
+        let p = plan(&recs, &req(&ex), &s, &cfg).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].info.peer_id, recs[0].peer_id);
+        assert_eq!(p[1].info.peer_id, recs[2].peer_id);
     }
 }

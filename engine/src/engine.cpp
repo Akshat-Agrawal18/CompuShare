@@ -232,6 +232,11 @@ std::vector<uint8_t> Engine::dispatch(uint64_t id, const P::Request& req, Outcom
         blocks_->open_session(q->session, q->n_ctx);
         return P::encode_ok(id);
     }
+    if (const auto* q = std::get_if<P::OpenSessionRangeReq>(&req)) {
+        need(Mode::Blocks, "OPEN_SESSION_RANGE");
+        blocks_->open_session(q->session, q->n_ctx, q->layer_start, q->layer_end);
+        return P::encode_ok(id);
+    }
     if (const auto* q = std::get_if<P::CloseSessionReq>(&req)) {
         need(Mode::Blocks, "CLOSE_SESSION");
         blocks_->close_session(q->session);

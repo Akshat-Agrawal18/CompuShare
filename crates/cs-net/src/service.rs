@@ -8,6 +8,7 @@ use cs_identity::{Member, Role, SignedRevocationList};
 use cs_proto::announce::{AnnounceRequest, AnnounceResponse, MAX_RECORDS, SignedProviderRecord};
 use cs_proto::chunk::{ChunkRequest, ChunkResponse};
 use cs_proto::forward::{ForwardRequest, ForwardResponse};
+use cs_proto::relay::{RelayRequest, RelayResponse};
 use cs_proto::session::{SessionRequest, SessionResponse};
 use cs_proto::{ErrorCode, ErrorMsg, ManifestId, PeerKey, SwarmId};
 use futures::StreamExt;
@@ -41,7 +42,7 @@ pub struct PeerInfo {
     pub ip_prefix: Option<String>,
 }
 
-/// Serves inbound session, forward and chunk requests. Only called for
+/// Serves inbound session, forward, relay and chunk requests. Only called for
 /// peers that passed the membership check (private swarms) and the rate
 /// limiter.
 #[async_trait::async_trait]
@@ -56,6 +57,13 @@ pub trait InboundHandler: Send + Sync + 'static {
     /// `/compushare/2/forward`.
     async fn forward(&self, _peer: PeerInfo, _req: ForwardRequest) -> ForwardResponse {
         ForwardResponse::Error(ErrorMsg::new(
+            ErrorCode::NotFound,
+            "this node does not serve layers",
+        ))
+    }
+    /// `/compushare/2/relay`.
+    async fn relay(&self, _peer: PeerInfo, _req: RelayRequest) -> RelayResponse {
+        RelayResponse::Error(ErrorMsg::new(
             ErrorCode::NotFound,
             "this node does not serve layers",
         ))
@@ -109,6 +117,7 @@ enum Proto {
     Auth,
     Session,
     Forward,
+    Relay,
     Chunk,
     /// Bytes served over `/compushare/2/chunk`.
     ChunkBytes,
@@ -138,6 +147,11 @@ enum Command {
         peer: PeerId,
         req: ForwardRequest,
         reply: Reply<ForwardResponse>,
+    },
+    Relay {
+        peer: PeerId,
+        req: RelayRequest,
+        reply: Reply<RelayResponse>,
     },
     Chunk {
         peer: PeerId,
@@ -177,6 +191,7 @@ enum Command {
 enum InboundReply {
     Session(ResponseChannel<SessionResponse>, SessionResponse),
     Forward(ResponseChannel<ForwardResponse>, ForwardResponse),
+    Relay(ResponseChannel<RelayResponse>, RelayResponse),
     Chunk(ResponseChannel<ChunkResponse>, ChunkResponse),
 }
 
@@ -310,6 +325,7 @@ impl Network {
             out_auth: HashMap::new(),
             out_session: HashMap::new(),
             out_forward: HashMap::new(),
+            out_relay: HashMap::new(),
             out_chunk: HashMap::new(),
             out_announce: HashMap::new(),
             waiters: HashMap::new(),
@@ -406,6 +422,13 @@ impl NetHandle {
     ) -> Result<ForwardResponse, NetError> {
         self.ready(peer).await?;
         self.call(|reply| Command::Forward { peer, req, reply })
+            .await?
+    }
+
+    /// One relay message (a relayed step, a hand-off or a cancel).
+    pub async fn relay(&self, peer: PeerId, req: RelayRequest) -> Result<RelayResponse, NetError> {
+        self.ready(peer).await?;
+        self.call(|reply| Command::Relay { peer, req, reply })
             .await?
     }
 
@@ -553,6 +576,7 @@ struct State {
     out_auth: HashMap<OutboundRequestId, PeerId>,
     out_session: HashMap<OutboundRequestId, Reply<SessionResponse>>,
     out_forward: HashMap<OutboundRequestId, Reply<ForwardResponse>>,
+    out_relay: HashMap<OutboundRequestId, Reply<RelayResponse>>,
     out_chunk: HashMap<OutboundRequestId, Reply<ChunkResponse>>,
     out_announce: HashMap<OutboundRequestId, (PeerId, Option<Reply<usize>>)>,
     waiters: HashMap<PeerId, Vec<Reply<()>>>,
@@ -657,6 +681,14 @@ impl State {
                 }
                 let id = self.swarm.behaviour_mut().forward.send_request(&peer, req);
                 self.out_forward.insert(id, reply);
+            }
+            Command::Relay { peer, req, reply } => {
+                if !self.peer_ready(&peer) {
+                    let _ = reply.send(Err(NetError::Unauthorized(peer)));
+                    return;
+                }
+                let id = self.swarm.behaviour_mut().relay.send_request(&peer, req);
+                self.out_relay.insert(id, reply);
             }
             Command::Chunk { peer, req, reply } => {
                 if !self.peer_ready(&peer) {
@@ -803,6 +835,7 @@ impl State {
         let failed = match r {
             InboundReply::Session(ch, resp) => b.session.send_response(ch, resp).is_err(),
             InboundReply::Forward(ch, resp) => b.forward.send_response(ch, resp).is_err(),
+            InboundReply::Relay(ch, resp) => b.relay.send_response(ch, resp).is_err(),
             InboundReply::Chunk(ch, resp) => b.chunk.send_response(ch, resp).is_err(),
         };
         if failed {
@@ -931,6 +964,7 @@ impl State {
         b.kad.open(peer);
         b.session.open(peer);
         b.forward.open(peer);
+        b.relay.open(peer);
         b.chunk.open(peer);
         b.announce.open(peer);
     }
@@ -940,6 +974,7 @@ impl State {
         b.kad.close(peer);
         b.session.close(peer);
         b.forward.close(peer);
+        b.relay.close(peer);
         b.chunk.close(peer);
         b.announce.close(peer);
     }
@@ -1086,6 +1121,7 @@ impl State {
             Proto::Auth => r.auth,
             Proto::Session => r.session,
             Proto::Forward => r.forward,
+            Proto::Relay => r.relay,
             Proto::Chunk => r.chunk,
             Proto::ChunkBytes => r.chunk_bytes,
             Proto::Announce => r.announce,
@@ -1236,6 +1272,7 @@ impl State {
             BehaviourEvent::Auth(e) => self.on_auth(e),
             BehaviourEvent::Session(e) => self.on_session(e),
             BehaviourEvent::Forward(e) => self.on_forward(e),
+            BehaviourEvent::Relay(e) => self.on_relay(e),
             BehaviourEvent::Chunk(e) => self.on_chunk(e),
             BehaviourEvent::Announce(e) => self.on_announce(e),
             BehaviourEvent::Kad(e) => self.on_kad(e),
@@ -1469,6 +1506,65 @@ impl State {
             }
             rr::Event::InboundFailure { peer, error, .. } => {
                 tracing::debug!(%peer, %error, "inbound forward failed")
+            }
+            rr::Event::ResponseSent { .. } => {}
+        }
+    }
+
+    fn on_relay(&mut self, e: rr::Event<RelayRequest, RelayResponse>) {
+        match e {
+            rr::Event::Message { peer, message, .. } => match message {
+                rr::Message::Request {
+                    request, channel, ..
+                } => match self.admit(&peer, Proto::Relay) {
+                    Err(err) => {
+                        let _ = self
+                            .swarm
+                            .behaviour_mut()
+                            .relay
+                            .send_response(channel, RelayResponse::Error(err));
+                    }
+                    Ok(info) => {
+                        let Some(permit) = self.permit() else {
+                            let _ = self.swarm.behaviour_mut().relay.send_response(
+                                channel,
+                                RelayResponse::Error(ErrorMsg::new(
+                                    ErrorCode::Busy,
+                                    "node overloaded",
+                                )),
+                            );
+                            return;
+                        };
+                        let h = self.handler.clone();
+                        let tx = self.replies_tx.clone();
+                        tokio::spawn(async move {
+                            let r = h.relay(info, request).await;
+                            drop(permit);
+                            let _ = tx.send(InboundReply::Relay(channel, r)).await;
+                        });
+                    }
+                },
+                rr::Message::Response {
+                    request_id,
+                    response,
+                } => {
+                    if let Some(tx) = self.out_relay.remove(&request_id) {
+                        let _ = tx.send(Ok(response));
+                    }
+                }
+            },
+            rr::Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if let Some(tx) = self.out_relay.remove(&request_id) {
+                    let _ = tx.send(Err(rr_failure(peer, &error)));
+                }
+            }
+            rr::Event::InboundFailure { peer, error, .. } => {
+                tracing::debug!(%peer, %error, "inbound relay failed")
             }
             rr::Event::ResponseSent { .. } => {}
         }

@@ -12,8 +12,9 @@
 //!   ([`auth`]). Until it succeeds a peer gets `Unauthorized` on every other
 //!   protocol and is never added to the routing table; peers that fail it are
 //!   disconnected and blocked for a while.
-//! - `/compushare/2/session`, `/compushare/2/forward`, `/compushare/2/chunk`:
-//!   handled by an [`InboundHandler`] supplied by the node.
+//! - `/compushare/2/session`, `/compushare/2/forward`, `/compushare/2/relay`,
+//!   `/compushare/2/chunk`: handled by an [`InboundHandler`] supplied by the
+//!   node.
 //! - `/compushare/2/announce`: signed provider records ([`records`]),
 //!   discovered through Kademlia provider announcements under keys derived
 //!   from the swarm, manifest id and layer range.

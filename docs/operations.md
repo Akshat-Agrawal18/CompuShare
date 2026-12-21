@@ -52,11 +52,39 @@ caps sessions in total and per peer.
 assembled slice file for the engine, so plan for about twice your share of
 the model.
 
+**How many layers.** Without `--layers` or `--blocks`, `provide` serves as
+many layers as fit in memory: 80% of the RAM that is available when it
+starts, minus 512 MiB. Per layer it counts the weights and the KV cache of
+two sessions of `n_ctx_max` tokens, and it prints what it decided. Set
+`[provider] memory_budget_mib` to give it a different budget; do this when
+the engine uses a GPU (the estimate reads system RAM, not VRAM) or when the
+machine is shared. Ranges of different providers may overlap and need not
+line up.
+
 **Bandwidth.** Each generated token sends one hidden state in and one out
-per session: `n_embd` values, 4 bytes each as f32 (16 KiB for an 8B Llama)
-or 2 bytes as f16. A prompt sends one row per prompt token. Latency matters
-more than throughput: every token makes a round trip from the consumer to
-each provider in the chain.
+per session: `n_embd` values, 2 bytes each as f16 (8 KiB for an 8B Llama),
+or 4 bytes with `[consumer] wire_dtype = "f32"`. A prompt sends one row
+per prompt token. With direct forwarding (`[consumer] direct_forwarding`,
+on by default) the consumer uploads it once and the providers pass it
+along, so a 2,000-token prompt for an 8B model uploads about 16 MiB
+however many providers there are; without it, 16 MiB per provider. Each
+provider also sends its result back to the consumer, so downloads stay one
+per provider. For a generated token, latency matters more than throughput:
+a token costs one trip around the chain (consumer, each provider in turn,
+consumer), or a round trip per provider without direct forwarding.
+`compushare chat --verbose` prints the time to the first token, tokens per
+second, the bytes sent and received, and how many steps went provider to
+provider.
+
+**Direct forwarding on a provider.** A provider must be able to open
+connections to the other providers of a route (the same addresses and
+relays consumers use). A hand-off that cannot reach the next provider only
+costs speed: the consumer notices within a few seconds and sends that step
+itself, and after two such problems in one generation it stops relaying
+for the rest of it. A provider keeps steps waiting for their input for at
+most 300 s and hand-offs waiting for their step for at most 15 s (at most
+64 of them and 256 MiB). Its metrics count `relay_steps`,
+`relay_handoffs` and `relay_handoff_failures`.
 
 **GPU.** `cs-engine` uses a ggml GPU backend when it was built with one and
 finds a device, and falls back to the CPU. Release archives ship the CPU

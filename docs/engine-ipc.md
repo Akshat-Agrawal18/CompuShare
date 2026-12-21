@@ -87,6 +87,7 @@ Every payload must be consumed exactly; trailing bytes are `BAD_ARG`.
 | 10 | TENSOR | engine -> host | `tensor` |
 | 11 | OPEN_SESSION | blocks | `session_id`, `u32 n_ctx` (`1 <= n_ctx <= n_ctx_max`) |
 | 12 | OK | engine -> host | empty |
+| 25 | OPEN_SESSION_RANGE | blocks | `session_id`, `u32 n_ctx`, `u32 layer_start`, `u32 layer_end`: a session over model layers `[layer_start, layer_end)` only, which must lie inside the loaded range (`BAD_ARG` otherwise). Its `FORWARD`s run just those layers and its KV cache holds just those layers. |
 | 13 | FORWARD | blocks | `session_id`, `u32 pos`, `tensor` |
 | 15 | LOGITS | head | `u8 only_last` (1 = only the last row), `u8 pad[3]`, `tensor` |
 | 16 | LOGITS_OK | engine -> host | `u32 n_rows`, `u32 n_vocab`, `n_rows x n_vocab x f32` |

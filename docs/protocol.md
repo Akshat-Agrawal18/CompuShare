@@ -52,6 +52,7 @@ the stream.
 | announce request / response | 8 KiB |
 | session request / response | 4 KiB |
 | forward request / response | 64 MiB + 64 (tensor data at most 64 MiB) |
+| relay request / response | 64 MiB + 2 KiB (tensor data at most 64 MiB) |
 | chunk request | 1 KiB |
 | chunk response | 4 MiB + 2 KiB |
 | auth request / response | 3 MiB (see section 14) |
@@ -90,6 +91,7 @@ Error codes:
 | 9 | RATE_LIMITED | too many requests |
 | 10 | TIMEOUT | provider's engine timed out |
 | 11 | EXPIRED | session or record expired |
+| 12 | RELAY | a relayed step did not get its input, or was withdrawn; not the answering provider's fault |
 
 The message text is for logs only; decisions use the code.
 
@@ -157,6 +159,16 @@ must reject forward or close calls for that session from any other peer.
 A provider refuses `Open` with `UNSUPPORTED` for a `dtype` its engine does
 not accept.
 
+`layers` may be the provider's whole served range or any contiguous part of
+it. The session then runs only those layers, and its inputs and outputs are
+the hidden states before `layers.start` and after `layers.end - 1`. A range
+that reaches outside the served one is refused with `NOT_FOUND`. A provider
+whose engine cannot run part of its range refuses with `UNSUPPORTED`.
+
+Consumers send f16 hidden states by default and f32 on request. When a
+result does not fit in f16 the provider answers the forward with
+`BAD_REQUEST`; the consumer then opens f32 sessions and replays.
+
 ## 7. `/compushare/2/forward`
 
 ```
@@ -179,6 +191,84 @@ twice the context size by default; over budget is `RATE_LIMITED`). A request
 rejected before it reaches the engine leaves the session as it was. If the
 engine fails the step, the provider ends the session and frees its engine
 state; later calls for it get `NOT_FOUND`.
+
+## 7a. `/compushare/2/relay`
+
+Direct forwarding: providers hand hidden states straight to the next
+provider of a route, so the consumer uploads each step once and a step's
+critical path is consumer, hop 1, hop 2, and so on, back to the consumer,
+instead of one round trip per hop.
+
+```
+PeerKey next.peer; SessionId next.session_id; u64 next.step     (NextHop)
+RelayInput:
+  tag 1 Tensor     Tensor tensor
+  tag 2 Upstream   PeerKey peer, u32 n_tokens (1..=65536)
+RelayRequest:
+  tag 1 Step       SessionId session_id, u64 step, u32 pos, RelayInput input,
+                   bool has_next, NextHop next (when has_next)
+  tag 2 Pass       SessionId session_id, u64 step, u32 pos, Tensor tensor
+  tag 3 Cancel     SessionId session_id, u64 step
+Handoff:
+  tag 0 None
+  tag 1 Started
+  tag 2 Failed     Error
+RelayResponse:
+  tag 1 Output     u64 step, Tensor tensor, Handoff handoff
+  tag 2 Accepted
+  tag 3 Cancelled  bool withdrawn
+  tag 255 Error
+```
+
+For one step the consumer sends a `Step` to every hop of the route at once.
+Hop 1's carries the input tensor; every later hop's names the previous hop
+as `Upstream`, the only peer whose input it takes. Each `Step` but the last
+names the next hop's peer, session and step. `pos + n_tokens` must not
+overflow `u32`.
+
+- **Step** (consumer to provider). Only the peer that opened the session may
+  send it; anyone else gets `NOT_FOUND`. `step` may be the session's next
+  step or up to 8 beyond it (`BAD_STATE` otherwise): a step sent ahead waits
+  until the session has run every earlier step, so a consumer can stream a
+  prompt's chunks through the route. A step with an `Upstream` input waits
+  for a `Pass` from exactly that peer, at the same `pos` and row count (at
+  most `relay_wait`, 300 s by default; then `RELAY`). The step then runs
+  exactly like a `/compushare/2/forward` request from the owner, with the
+  same checks, row cap and rate limit. When it names a next hop, the
+  provider starts a `Pass` of its output to that peer and answers its own
+  step without waiting for the pass: `Output` carries the output (same shape
+  and dtype as the input, `step` echoed) and `handoff` says whether the pass
+  started. Whether it arrived shows in the next hop's answer.
+- **Pass** (provider to provider). Data only. It completes only a waiting
+  `Step` that names the sender as `Upstream`, for the same session, step,
+  position and row count, and never starts work by itself. A pass that
+  arrives before its step waits (at most `relay_pass_wait`, 15 s by default;
+  at most 64 passes and 256 MiB per provider, `BUSY` beyond). The answer is
+  `Accepted` once a step took it; `NOT_FOUND` when a different step waits
+  there; `RELAY` when no step came.
+- **Cancel** (consumer to provider). From the session's owner only.
+  `withdrawn = true` means the step will not run: it was waiting for its
+  input or its turn (it then answers `RELAY`), or it has not arrived yet (it
+  is refused with `RELAY` when it does; the last 1,024 such withdrawals are
+  remembered). `false` means it ran or is running, or the sender does not
+  own the session.
+
+The consumer still receives every hop's output. It books each hop exactly
+as with `/compushare/2/forward` (history for replay, step counter, audits on
+the same fraction of steps). If hop `i + 1` has not answered within a grace
+period after hop `i` (2 s plus three times the transfer time at 10 Mbit/s),
+the consumer cancels it; when the cancel withdraws the step, it sends the
+step again over `/compushare/2/forward` itself. Any failure (a provider that
+does not speak this protocol, a pass that could not start or did not arrive,
+an audit that replaced an output) ends relaying for that step: the consumer
+first cancels the steps still waiting and books those that ran, then
+continues hop by hop with the usual failover. After two relay problems in
+one generation it stops relaying for the rest of it.
+
+What a provider learns: the peer and session that come after it on the
+route (from `next`) and the peer before it (from `Upstream`). Without
+relaying it learns neither. It still sees only its own layers' hidden
+states, as before.
 
 ## 8. `/compushare/2/chunk`
 
@@ -298,7 +388,7 @@ pnet keys use the libp2p format:
 
 Fuzz targets (cargo-fuzz layout, excluded from the workspace):
 
-- `crates/cs-proto/fuzz`: `announce`, `session`, `forward`, `chunk`,
+- `crates/cs-proto/fuzz`: `announce`, `session`, `forward`, `relay`, `chunk`,
   `frame_stream`, `identity` (certificates, revocation lists, invites, PSKs).
 - `crates/cs-models/fuzz`: `gguf_parse`, `manifest_decode`.
 - `crates/cs-engine-host/fuzz`: `engine_codec`.
@@ -351,7 +441,7 @@ version checks run before the list's signature check.
 A peer is *ready* only when both directions succeeded: we verified its hello
 and it answered our request with `Ok`. Each connection has a gate for
 inbound streams. Until the node has verified the peer's hello, the gate is
-closed and every inbound `session`, `forward`, `chunk`, `announce` and
+closed and every inbound `session`, `forward`, `relay`, `chunk`, `announce` and
 Kademlia stream from that peer is refused during protocol negotiation,
 before any of its bytes are read; at most 2 auth streams may be open at
 once. The node opens the gate after verifying the hello and before it sends

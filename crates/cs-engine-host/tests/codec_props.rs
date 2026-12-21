@@ -69,6 +69,14 @@ fn arb_request() -> impl Strategy<Value = Request> {
         prop::collection::vec(any::<i32>(), 0..10).prop_map(Request::Embed),
         (any::<[u8; 16]>(), any::<u32>())
             .prop_map(|(id, n_ctx)| Request::OpenSession { id, n_ctx }),
+        (any::<[u8; 16]>(), any::<u32>(), any::<u32>(), any::<u32>()).prop_map(
+            |(id, n_ctx, layer_start, layer_end)| Request::OpenSessionRange {
+                id,
+                n_ctx,
+                layer_start,
+                layer_end
+            }
+        ),
         (any::<[u8; 16]>(), any::<u32>(), arb_tensor())
             .prop_map(|(id, pos, tensor)| Request::Forward { id, pos, tensor }),
         (any::<bool>(), arb_tensor())

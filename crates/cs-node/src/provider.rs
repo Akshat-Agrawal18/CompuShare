@@ -2,8 +2,9 @@
 //!
 //! Every request is validated before it reaches the engine:
 //!
-//! - sessions: manifest and layer range must match exactly what is served,
-//!   `n_ctx` must fit the per-session limit, and per-peer, global session and
+//! - sessions: the manifest must be the one served and the layer range a
+//!   contiguous part of the served range (a session over part of it runs
+//!   only those layers), `n_ctx` must fit the per-session limit, and per-peer, global session and
 //!   total-context budgets must have room;
 //! - forward: the session must exist, belong to the requesting peer and
 //!   predate the last engine restart; `step` must be the next expected one;
@@ -22,6 +23,10 @@
 //! turn, so a peer with many sessions cannot crowd others out; per-peer row
 //! budgets are charged before a step is queued, exactly as without
 //! batching.
+//!
+//! Steps may also arrive over `/compushare/2/relay`, with their input handed
+//! over by the previous provider of the route and their output handed on to
+//! the next one; see [`relay`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -45,6 +50,10 @@ use tokio::sync::{Mutex, Notify, oneshot};
 use crate::chunks::ChunkServer;
 use crate::engine::{BatchStep, BlockEngine, EngineFailure};
 use crate::random_bytes;
+
+pub mod relay;
+use cs_proto::relay::{RelayRequest, RelayResponse};
+pub use relay::RelayLink;
 
 /// Provider limits.
 #[derive(Debug, Clone)]
@@ -82,6 +91,12 @@ pub struct ProviderConfig {
     /// Most token rows in one engine batch (a single larger step still runs,
     /// alone).
     pub batch_max_rows: u32,
+    /// How long a relayed step waits for the previous provider's output.
+    pub relay_wait: Duration,
+    /// How long a hand-off that arrived before its step waits for it.
+    pub relay_pass_wait: Duration,
+    /// How long handing an output to the next provider may take.
+    pub relay_pass_timeout: Duration,
 }
 
 /// Default for [`ProviderConfig::max_rows_per_forward`].
@@ -115,6 +130,9 @@ impl ProviderConfig {
             peer_rows_burst: f64::from(n_ctx_max.max(1)) * 2.0,
             batch_window: DEFAULT_BATCH_WINDOW,
             batch_max_rows: DEFAULT_BATCH_MAX_ROWS,
+            relay_wait: Duration::from_secs(300),
+            relay_pass_wait: Duration::from_secs(15),
+            relay_pass_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -153,6 +171,12 @@ pub struct ProviderMetrics {
     pub forward_batches: AtomicU64,
     /// Steps that ran in such batches.
     pub batched_steps: AtomicU64,
+    /// Steps that arrived over `/compushare/2/relay`.
+    pub relay_steps: AtomicU64,
+    /// Outputs handed to the next provider.
+    pub relay_handoffs: AtomicU64,
+    /// Hand-offs to the next provider that failed.
+    pub relay_handoff_failures: AtomicU64,
 }
 
 /// A point-in-time copy of [`ProviderMetrics`].
@@ -182,6 +206,12 @@ pub struct MetricsSnapshot {
     pub forward_batches: u64,
     /// See [`ProviderMetrics`].
     pub batched_steps: u64,
+    /// See [`ProviderMetrics`].
+    pub relay_steps: u64,
+    /// See [`ProviderMetrics`].
+    pub relay_handoffs: u64,
+    /// See [`ProviderMetrics`].
+    pub relay_handoff_failures: u64,
 }
 
 impl ProviderMetrics {
@@ -201,6 +231,9 @@ impl ProviderMetrics {
             chunks_served: g(&self.chunks_served),
             forward_batches: g(&self.forward_batches),
             batched_steps: g(&self.batched_steps),
+            relay_steps: g(&self.relay_steps),
+            relay_handoffs: g(&self.relay_handoffs),
+            relay_handoff_failures: g(&self.relay_handoff_failures),
         }
     }
 }
@@ -237,8 +270,8 @@ impl Sessions {
     }
 }
 
-/// Serves `/compushare/2/session`, `/compushare/2/forward` and
-/// `/compushare/2/chunk`.
+/// Serves `/compushare/2/session`, `/compushare/2/forward`,
+/// `/compushare/2/relay` and `/compushare/2/chunk`.
 pub struct ProviderService {
     cfg: ProviderConfig,
     engine: Arc<dyn BlockEngine>,
@@ -257,6 +290,13 @@ pub struct ProviderService {
     /// Peers whose connections closed, with the time; their sessions not
     /// used since are dropped.
     gone: std::sync::Mutex<HashMap<PeerId, Instant>>,
+    /// Relayed steps and hand-offs waiting for each other.
+    rendezvous: std::sync::Mutex<relay::Rendezvous>,
+    /// How hand-offs reach other providers (none: relayed steps still run,
+    /// but every hand-off fails).
+    relay_link: std::sync::RwLock<Option<Arc<dyn RelayLink>>>,
+    /// Woken whenever a step of any session finished.
+    step_done: Notify,
 }
 
 /// Most peers with a row bucket; beyond this the oldest buckets are dropped
@@ -319,6 +359,9 @@ impl ProviderService {
             chunks,
             rows: std::sync::Mutex::new(HashMap::new()),
             gone: std::sync::Mutex::new(HashMap::new()),
+            rendezvous: std::sync::Mutex::new(relay::Rendezvous::default()),
+            relay_link: std::sync::RwLock::new(None),
+            step_done: Notify::new(),
         })
     }
 
@@ -446,10 +489,16 @@ impl ProviderService {
         if manifest_id != self.cfg.manifest_id {
             return refuse(err(ErrorCode::NotFound, "model not served here"));
         }
-        if layers != self.cfg.layers {
+        if !self.cfg.layers.covers(&layers) {
             return refuse(err(
                 ErrorCode::NotFound,
-                "exactly the served layer range must be requested",
+                format!(
+                    "layers {}..{} are not all served here ({}..{} are)",
+                    layers.start(),
+                    layers.end(),
+                    self.cfg.layers.start(),
+                    self.cfg.layers.end()
+                ),
             ));
         }
         if n_ctx == 0 || n_ctx > self.cfg.n_ctx_max {
@@ -495,7 +544,16 @@ impl ProviderService {
                 },
             );
         }
-        match self.engine.open_session(engine_id, n_ctx).await {
+        // A session may cover any contiguous part of the served range, so
+        // providers whose ranges overlap can still be chained.
+        let opened = if layers == self.cfg.layers {
+            self.engine.open_session(engine_id, n_ctx).await
+        } else {
+            self.engine
+                .open_session_range(engine_id, n_ctx, layers)
+                .await
+        };
+        match opened {
             Ok(()) => {
                 let mut s = self.sessions.lock().await;
                 if let Some(x) = s.map.get_mut(&net_id) {
@@ -519,6 +577,9 @@ impl ProviderService {
                 refuse(match e {
                     EngineFailure::Budget(m) => err(ErrorCode::Busy, m),
                     EngineFailure::Crashed(_) => err(ErrorCode::Internal, "engine failure"),
+                    EngineFailure::BadRequest(m) if layers != self.cfg.layers => {
+                        err(ErrorCode::Unsupported, m)
+                    }
                     other => err(ErrorCode::Internal, other.to_string()),
                 })
             }
@@ -548,6 +609,13 @@ impl ProviderService {
     }
 
     async fn forward_step(&self, peer: &PeerInfo, req: ForwardRequest) -> ForwardResponse {
+        let r = self.forward_step_inner(peer, req).await;
+        // Relayed steps waiting their turn look again.
+        self.step_done.notify_waiters();
+        r
+    }
+
+    async fn forward_step_inner(&self, peer: &PeerInfo, req: ForwardRequest) -> ForwardResponse {
         let reject = |e: ErrorMsg| {
             inc(&self.metrics.forwards_rejected);
             ForwardResponse::Error(e)
@@ -1043,6 +1111,10 @@ impl InboundHandler for ProviderService {
         self.forward_step(&peer, req).await
     }
 
+    async fn relay(&self, peer: PeerInfo, req: RelayRequest) -> RelayResponse {
+        ProviderService::relay(self, &peer, req).await
+    }
+
     async fn chunk(&self, _peer: PeerInfo, req: ChunkRequest) -> ChunkResponse {
         match &self.chunks {
             Some(c) => {
@@ -1076,6 +1148,13 @@ impl InboundHandler for HandlerSlot {
         match self.get() {
             Some(p) => InboundHandler::forward(&*p, peer, req).await,
             None => ForwardResponse::Error(err(ErrorCode::NotFound, "not serving yet")),
+        }
+    }
+
+    async fn relay(&self, peer: PeerInfo, req: RelayRequest) -> RelayResponse {
+        match self.get() {
+            Some(p) => InboundHandler::relay(&*p, peer, req).await,
+            None => RelayResponse::Error(err(ErrorCode::NotFound, "not serving yet")),
         }
     }
 
@@ -1145,10 +1224,16 @@ mod tests {
     use crate::engine::BlockShape;
     use cs_proto::Tensor;
 
+    mod relay;
+
     /// Adds 1.0 per block; tracks sessions like the real engine.
     #[derive(Default)]
     struct FakeBlocks {
         sessions: std::sync::Mutex<HashMap<[u8; 16], u32>>,
+        /// Layers per session opened over part of the range.
+        ranges: std::sync::Mutex<HashMap<[u8; 16], LayerRange>>,
+        /// Refuse sessions over part of the range.
+        no_ranges: AtomicBool,
         fail_next: AtomicBool,
         /// Next forward fails with BAD_ARG (e.g. a non-finite result).
         bad_next: AtomicBool,
@@ -1184,6 +1269,19 @@ mod tests {
             s.insert(id, n_ctx);
             Ok(())
         }
+        async fn open_session_range(
+            &self,
+            id: [u8; 16],
+            n_ctx: u32,
+            layers: LayerRange,
+        ) -> Result<(), EngineFailure> {
+            if self.no_ranges.load(Ordering::SeqCst) {
+                return Err(EngineFailure::BadRequest("no partial ranges".into()));
+            }
+            self.open_session(id, n_ctx).await?;
+            self.ranges.lock().unwrap().insert(id, layers);
+            Ok(())
+        }
         async fn forward(
             &self,
             id: [u8; 16],
@@ -1201,7 +1299,13 @@ mod tests {
             if self.bad_next.swap(false, Ordering::SeqCst) {
                 return Err(EngineFailure::BadRequest("result is not finite".into()));
             }
-            let v: Vec<f32> = input.to_f32().iter().map(|x| x + 4.0).collect();
+            let add = self
+                .ranges
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map_or(4.0, |r| r.len() as f32);
+            let v: Vec<f32> = input.to_f32().iter().map(|x| x + add).collect();
             Ok(Tensor::from_f32(input.n_tokens(), input.n_embd(), &v).unwrap())
         }
         async fn forward_batch(&self, steps: &[BatchStep]) -> Vec<Result<Tensor, EngineFailure>> {
@@ -1320,10 +1424,10 @@ mod tests {
     async fn session_budgets() {
         let (_e, s) = svc();
         let (a, b) = (peer(1), peer(2));
-        // Wrong range / manifest.
+        // A range that reaches outside the served one.
         let bad = SessionRequest::Open {
             manifest_id: ManifestId([1; 32]),
-            layers: LayerRange::new(0, 3).unwrap(),
+            layers: LayerRange::new(0, 5).unwrap(),
             n_ctx: 8,
             dtype: DType::F32,
         };
@@ -1510,6 +1614,48 @@ mod tests {
             SessionResponse::Error(e) if e.code == ErrorCode::Unsupported
         ));
         assert!(e.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sessions_over_part_of_the_served_range() {
+        let (e, s) = svc();
+        let a = peer(1);
+        let part = |x: u32, y: u32| SessionRequest::Open {
+            manifest_id: ManifestId([1; 32]),
+            layers: LayerRange::new(x, y).unwrap(),
+            n_ctx: 8,
+            dtype: DType::F32,
+        };
+        // Reaching outside the served 0..4 is refused before the engine.
+        assert!(matches!(
+            InboundHandler::session(&s, a.clone(), part(2, 5)).await,
+            SessionResponse::Error(e) if e.code == ErrorCode::NotFound
+        ));
+        assert!(e.sessions.lock().unwrap().is_empty());
+        // Layers 1..3 only: the engine runs two layers, not four.
+        let SessionResponse::Opened { session_id, .. } =
+            InboundHandler::session(&s, a.clone(), part(1, 3)).await
+        else {
+            panic!("not opened");
+        };
+        let out = run(&s, &a, fwd(session_id, 0, 0, 1, 4)).await.unwrap();
+        assert_eq!(out.to_f32(), vec![3.0; 4]);
+        // The whole range still goes through the plain open.
+        let whole = open(&s, &a, 8).await.unwrap();
+        let out = run(&s, &a, fwd(whole, 0, 0, 1, 4)).await.unwrap();
+        assert_eq!(out.to_f32(), vec![5.0; 4]);
+        assert_eq!(e.ranges.lock().unwrap().len(), 1);
+
+        // An engine that cannot do it: refused as unsupported, nothing leaks.
+        let (e, s) = svc();
+        e.no_ranges.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            InboundHandler::session(&s, a.clone(), part(1, 3)).await,
+            SessionResponse::Error(e) if e.code == ErrorCode::Unsupported
+        ));
+        assert!(e.sessions.lock().unwrap().is_empty());
+        assert_eq!(s.sessions.lock().await.map.len(), 0);
+        open(&s, &a, 8).await.unwrap();
     }
 
     #[tokio::test]

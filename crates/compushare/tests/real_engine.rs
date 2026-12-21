@@ -302,6 +302,10 @@ impl RealSwarm {
         };
         let members = (0..providers).map(|_| join("provider")).collect();
         let consumer = join("consumer");
+        // These tests compare token for token with a local run, so hidden
+        // states travel as f32. (f16, the default, rounds them, which can
+        // flip a near-tie on a random test model.)
+        set_wire_dtype(&consumer, "f32");
         Self {
             env,
             _dir: dir,
@@ -400,6 +404,86 @@ async fn real_engine_two_providers_match_local_run() {
         eprintln!("matched tools/reference.py on {k} of {} tokens", got.len());
     }
     eprintln!("network output: {}", out.trim());
+    let (dtype, f32_kib) = wire_report(&err);
+    assert_eq!(dtype, "f32");
+
+    // The default, f16: the real engine takes and returns f16 hidden
+    // states, the same number of tokens comes out, and half the bytes
+    // cross the network. Rounding to f16 may flip a near-tie on this
+    // random model, so the tokens are reported, not compared.
+    set_wire_dtype(&s.consumer, "f16");
+    let (ok, out, err) = s
+        .consumer
+        .run(
+            &s.chat_args(&boot, &n.to_string()),
+            Duration::from_secs(180),
+        )
+        .await;
+    assert!(ok, "f16 chat failed:\n{out}\n{err}");
+    let half = tokens(&err);
+    assert!(!half.is_empty());
+    let (dtype, f16_kib) = wire_report(&err);
+    assert_eq!(dtype, "f16");
+    if half.len() == want.len() {
+        assert!(
+            f16_kib * 2 <= f32_kib + 2 && f16_kib > 0,
+            "f16 sent {f16_kib} KiB, f32 sent {f32_kib} KiB"
+        );
+    }
+    let same = half.iter().zip(&want).take_while(|(a, b)| a == b).count();
+    eprintln!(
+        "f16 hidden states: {same} of {} tokens equal the f32 run",
+        want.len()
+    );
+}
+
+/// Two providers whose ranges overlap and do not abut (0..n-1 and 1..n):
+/// the route hands over inside the overlap, each engine runs only its part
+/// of the layers, and the text equals a local run of the whole model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CS_ENGINE_BIN and CS_TEST_MODEL"]
+async fn real_engine_overlapping_ranges_match_local_run() {
+    let s = RealSwarm::new(env(), 1);
+    assert!(s.n_layer >= 3, "needs at least 3 layers");
+    let first = format!("0..{}", s.n_layer - 1);
+    let second = format!("1..{}", s.n_layer);
+    let mut a = s
+        .admin
+        .spawn(&["provide", "--layers", &first, "--listen", LOCAL]);
+    a.wait_for("Provider ready", Duration::from_secs(120)).await;
+    let boot = a.addr().await;
+    let mut b = s.members[0].spawn(&[
+        "provide",
+        "--layers",
+        &second,
+        "--listen",
+        LOCAL,
+        "--bootstrap",
+        &boot,
+    ]);
+    b.wait_for("Provider ready", Duration::from_secs(120)).await;
+
+    let n = 32;
+    let (ok, out, err) = s
+        .consumer
+        .run(
+            &s.chat_args(&boot, &n.to_string()),
+            Duration::from_secs(180),
+        )
+        .await;
+    assert!(
+        ok,
+        "chat failed:\n{out}\n{err}\nadmin:\n{}\nprovider:\n{}",
+        a.log(),
+        b.log()
+    );
+    let got = tokens(&err);
+    let (_, want) = local_reference(&s.env, PROMPT, n).await;
+    assert_eq!(
+        got, want,
+        "overlapping providers differ from a local run of the same engine"
+    );
+    assert!(a.log().contains("session opened") && b.log().contains("session opened"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -481,6 +565,33 @@ async fn real_engine_failover_mid_generation() {
 }
 
 /// A model file named by `var`, else `default` next to the test model.
+fn set_wire_dtype(n: &Node, dtype: &str) {
+    let p = n.home.path().join("config/config.toml");
+    let cfg = std::fs::read_to_string(&p).unwrap();
+    let old = cfg
+        .lines()
+        .find(|l| l.starts_with("wire_dtype ="))
+        .unwrap_or_else(|| panic!("unexpected config layout:\n{cfg}"))
+        .to_owned();
+    std::fs::write(
+        &p,
+        cfg.replacen(&old, &format!("wire_dtype = {dtype:?}"), 1),
+    )
+    .unwrap();
+}
+
+/// What `--verbose` reported: the element type and the KiB sent.
+fn wire_report(stderr: &str) -> (String, u64) {
+    let line = stderr
+        .lines()
+        .find(|l| l.contains("hidden states as "))
+        .unwrap_or_else(|| panic!("no transfer report in:\n{stderr}"));
+    let rest = line.split("hidden states as ").nth(1).unwrap();
+    let (dtype, rest) = rest.split_once(", ").unwrap();
+    let kib = rest.split(' ').next().unwrap().parse().unwrap();
+    (dtype.to_owned(), kib)
+}
+
 fn side_model(env: &Env, var: &str, default: &str) -> Option<PathBuf> {
     let p = std::env::var_os(var)
         .map(PathBuf::from)

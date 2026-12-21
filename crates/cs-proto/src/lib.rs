@@ -4,7 +4,7 @@
 //! - [`frame`]: `u32`-length-prefixed framing with per-message size limits and
 //!   async helpers over `futures` `AsyncRead`/`AsyncWrite`.
 //! - [`sig`]: domain-separated Ed25519 signatures.
-//! - Protocols: [`announce`], [`session`], [`forward`], [`chunk`], each with
+//! - Protocols: [`announce`], [`session`], [`forward`], [`relay`], [`chunk`], each with
 //!   its libp2p protocol name, request and response types.
 //! - [`error`]: error responses with machine-readable codes.
 //!
@@ -19,6 +19,7 @@ pub mod chunk;
 pub mod error;
 pub mod forward;
 pub mod frame;
+pub mod relay;
 pub mod session;
 pub mod sig;
 pub mod tensor;

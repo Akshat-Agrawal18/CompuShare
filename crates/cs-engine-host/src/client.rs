@@ -505,6 +505,47 @@ impl Engine {
         }
     }
 
+    /// Open a KV session over model layers `layer_start..layer_end` only,
+    /// which must lie inside the loaded range (blocks mode). Its forwards
+    /// run just those layers.
+    pub async fn open_session_range(
+        &mut self,
+        id: [u8; 16],
+        n_ctx: u32,
+        layer_start: u32,
+        layer_end: u32,
+    ) -> Result<(), EngineError> {
+        let max = self.load.as_ref().map_or(0, |l| l.n_ctx_max);
+        if n_ctx == 0 || n_ctx > max {
+            return Err(EngineError::InvalidRequest(format!(
+                "n_ctx must be in 1..={max}"
+            )));
+        }
+        let loaded = match self.load.as_ref().map(|l| l.mode) {
+            Some(LoadMode::Blocks {
+                layer_start,
+                layer_end,
+            }) => Some((layer_start, layer_end)),
+            _ => None,
+        };
+        if layer_start >= layer_end || loaded.is_none_or(|(a, b)| layer_start < a || layer_end > b)
+        {
+            return Err(EngineError::InvalidRequest(format!(
+                "layers {layer_start}..{layer_end} are outside the loaded range"
+            )));
+        }
+        let req = Request::OpenSessionRange {
+            id,
+            n_ctx,
+            layer_start,
+            layer_end,
+        };
+        match self.call(req).await? {
+            Response::Ok => Ok(()),
+            other => Err(self.unexpected(other).await),
+        }
+    }
+
     fn check_hidden(&self, t: &Tensor) -> Result<(), EngineError> {
         let m = self.require_model()?;
         if t.n_embd() != m.n_embd {

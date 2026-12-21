@@ -228,6 +228,18 @@ public:
         ok(MsgType::OpenSession, p, MsgType::Ok);
     }
 
+    static Payload open_range_payload(const cs::proto::SessionId& s, uint32_t n_ctx, uint32_t ls,
+                                      uint32_t le) {
+        Payload p;
+        p.session(s).u32(n_ctx).u32(ls).u32(le);
+        return p;
+    }
+
+    // A session over model layers [ls, le) of the loaded ones.
+    void open_range(const cs::proto::SessionId& s, uint32_t n_ctx, uint32_t ls, uint32_t le) {
+        ok(MsgType::OpenSessionRange, open_range_payload(s, n_ctx, ls, le), MsgType::Ok);
+    }
+
     Response forward_raw(const cs::proto::SessionId& s, uint32_t pos, const std::vector<float>& x,
                          bool f16 = false) {
         const auto n = static_cast<uint32_t>(x.size() / n_embd_);

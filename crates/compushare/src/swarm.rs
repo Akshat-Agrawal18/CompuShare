@@ -424,6 +424,10 @@ pub fn confirm_public(paths: &Paths, cfg: &mut Config, assume_yes: bool) -> Resu
     eprintln!("WARNING: you are about to use the PUBLIC CompuShare network.");
     eprintln!("Providers on the public network run parts of the model for you and CAN READ");
     eprintln!("your prompts and the responses. Do not send anything you would not post publicly.");
+    eprintln!("Providers also hand your work straight to each other, so each one learns which");
+    eprintln!(
+        "peer comes after it on your route (turn off with [consumer] direct_forwarding = false)."
+    );
     eprintln!("Use a private swarm with people you trust for anything else. See docs/privacy.md.");
     let ok = if assume_yes {
         true

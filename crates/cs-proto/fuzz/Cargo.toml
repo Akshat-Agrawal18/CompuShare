@@ -38,6 +38,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "relay"
+path = "fuzz_targets/relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "chunk"
 path = "fuzz_targets/chunk.rs"
 test = false
