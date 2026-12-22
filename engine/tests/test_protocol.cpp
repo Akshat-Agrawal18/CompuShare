@@ -218,6 +218,8 @@ TEST(forward_tensor_parse) {
     CHECK(std::holds_alternative<P::Request>(bad(1, 0, 2, 2, 8)));
     // overflow: n_tokens * n_embd * 4 wraps 32 bits
     CHECK(is_err(bad(0, 0, 0x10000, 0x10000, 0), ErrorCode::BadArg));
+    // 2^62 f32 elements: the byte count wraps 64 bits to 0.
+    CHECK(is_err(bad(0, 0, 0x80000000u, 0x80000000u, 0), ErrorCode::BadArg));
 }
 
 TEST(forward_batch_parse) {

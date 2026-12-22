@@ -132,8 +132,10 @@ bool read_tensor(Reader& r, TensorView& t, ParseError& err, bool exact = true) {
         return false;
     }
     t.dtype = static_cast<DType>(dtype);
-    const uint64_t n_bytes = uint64_t(t.n_tokens) * t.n_embd * dtype_size(t.dtype);
-    if (exact ? n_bytes != r.remaining() : n_bytes > r.remaining()) {
+    // Bound the element count first: the byte count can wrap 64 bits.
+    const uint64_t n_elem = uint64_t(t.n_tokens) * t.n_embd;
+    const uint64_t n_bytes = n_elem * dtype_size(t.dtype);
+    if (n_elem > r.remaining() / dtype_size(t.dtype) || (exact && n_bytes != r.remaining())) {
         err = bad("tensor: data size does not match n_tokens * n_embd");
         return false;
     }
@@ -498,17 +500,25 @@ std::vector<uint8_t> FrameWriter::finish() && {
     return std::move(buf_);
 }
 
-std::vector<uint8_t> encode_error(uint64_t id, ErrorCode code, std::string_view message) {
-    std::string_view m = message.substr(0, 1024);
-    std::string safe;
+namespace {
+
+// An error message as it goes on the wire: cut to kMaxErrorMessage bytes and,
+// if that is not valid UTF-8, with every non-ASCII byte replaced.
+std::string wire_message(std::string_view message) {
+    std::string m(message.substr(0, kMaxErrorMessage));
     if (!valid_utf8(m)) {
-        safe.reserve(m.size());
-        for (char c : m) safe.push_back((static_cast<unsigned char>(c) < 0x80) ? c : '?');
-        m = safe;
+        for (char& c : m)
+            if (static_cast<unsigned char>(c) >= 0x80) c = '?';
     }
+    return m;
+}
+
+}  // namespace
+
+std::vector<uint8_t> encode_error(uint64_t id, ErrorCode code, std::string_view message) {
     FrameWriter w(MsgType::Error, id);
     w.u32(static_cast<uint32_t>(code));
-    w.str(m);
+    w.str(wire_message(message));
     return std::move(w).finish();
 }
 
@@ -599,13 +609,7 @@ std::vector<uint8_t> encode_tensor_batch(uint64_t id, std::span<const BatchResul
     for (const auto& e : results) {
         w.u32(static_cast<uint32_t>(e.code));
         if (!e.ok()) {
-            std::string_view m = std::string_view(e.message).substr(0, kMaxErrorMessage);
-            std::string safe;
-            if (!valid_utf8(m)) {
-                for (char c : m) safe.push_back((static_cast<unsigned char>(c) < 0x80) ? c : '?');
-                m = safe;
-            }
-            w.str(m);
+            w.str(wire_message(e.message));
             continue;
         }
         w.u8(static_cast<uint8_t>(e.dtype));

@@ -533,6 +533,20 @@ async fn chain_round_trip() {
 }
 
 #[tokio::test]
+async fn a_gone_receiver_stops_generation_with_no_text_to_send() {
+    let (net, _) = FakeNet::new(&[(0, 8, Behave::Honest)]);
+    let (p, _) = pipeline(net, 0.0);
+    let mut gp = params(5);
+    // Holds back all output.
+    gp.stop = vec!["<18><26><34><42><50><58>".into()];
+    let (tx, rx) = mpsc::channel(64);
+    drop(rx);
+    let s = p.generate(vec![10], &gp, tx).await.unwrap();
+    assert_eq!(s.finish, FinishReason::Cancelled);
+    assert_eq!(s.completion_tokens, 0);
+}
+
+#[tokio::test]
 async fn stops_and_eos() {
     let (net, _) = FakeNet::new(&[(0, 8, Behave::Honest)]);
     let (p, _) = pipeline(net, 0.0);

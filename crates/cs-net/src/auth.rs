@@ -282,7 +282,7 @@ impl Gate {
         match &self.revocations {
             Some(rl) => {
                 !rl.is_key_revoked(&member.subject)
-                    && !rl.revoked_serials().contains(&member.serial)
+                    && rl.revoked_serials().binary_search(&member.serial).is_err()
             }
             None => true,
         }

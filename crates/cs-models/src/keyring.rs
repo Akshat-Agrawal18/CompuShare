@@ -25,9 +25,14 @@ impl PublisherKeyring {
         Self::default()
     }
 
-    /// Trust `key` under a display name.
+    /// Trust `key` under a display name. Whitespace and `#` in the name
+    /// become `_`: the text format could not be read back with them.
     pub fn add(&mut self, name: &str, key: PublicKey) {
-        self.keys.insert(key, name.to_owned());
+        let mut name = name.replace(|c: char| c.is_whitespace() || c == '#', "_");
+        if name.is_empty() {
+            name.push('_');
+        }
+        self.keys.insert(key, name);
     }
 
     /// Stop trusting `key`.
@@ -105,5 +110,13 @@ mod tests {
         assert!(PublisherKeyring::parse("a").is_err());
         assert!(PublisherKeyring::parse("a notakey").is_err());
         assert!(PublisherKeyring::parse("a b c").is_err());
+    }
+
+    #[test]
+    fn awkward_names_stay_readable() {
+        let mut k = PublisherKeyring::new();
+        k.add("Jane #1\nx", Keypair::from_seed(&[1; 32]).public_key());
+        k.add("", Keypair::from_seed(&[2; 32]).public_key());
+        assert_eq!(PublisherKeyring::parse(&k.to_text()).unwrap(), k);
     }
 }

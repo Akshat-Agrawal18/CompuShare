@@ -596,6 +596,10 @@ impl Run<'_> {
         let prefill_ms = started.elapsed().as_secs_f64() * 1000.0;
         let decode_started = Instant::now();
         let finish = 'decode: loop {
+            // Stop for a gone receiver even while no text is ready to send.
+            if tx.is_closed() {
+                break FinishReason::Cancelled;
+            }
             for tok in next.drain(..) {
                 if tok == info.eos {
                     break 'decode FinishReason::Stop;
@@ -1559,9 +1563,6 @@ pub fn describe_route(route: &[(String, u32, u32)]) -> String {
         .collect::<Vec<_>>()
         .join(" → ")
 }
-
-#[allow(dead_code)]
-fn _assert_layer_range(_: LayerRange) {}
 
 pub mod relayed;
 

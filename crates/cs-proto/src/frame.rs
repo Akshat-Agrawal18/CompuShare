@@ -72,6 +72,9 @@ fn check_len(len: u64, max: usize) -> Result<(), FrameError> {
     }
 }
 
+/// Most bytes reserved for a frame before any of its payload has arrived.
+const READ_CHUNK: usize = 64 * 1024;
+
 /// Read one raw frame payload of at most `max` bytes.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
@@ -93,8 +96,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
     let len = u32::from_le_bytes(prefix);
     check_len(u64::from(len), max)?;
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf).await?;
+    // Grow with the bytes received, so a bare prefix cannot make us commit
+    // the whole declared length.
+    let mut buf = Vec::with_capacity((len as usize).min(READ_CHUNK));
+    r.take(u64::from(len)).read_to_end(&mut buf).await?;
+    if buf.len() != len as usize {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(buf)
 }
 
@@ -177,6 +185,28 @@ mod tests {
             block_on(read_frame(&mut rd, 10)),
             Err(FrameError::BadLength { .. })
         ));
+    }
+
+    #[test]
+    fn declared_length_is_not_allocated_up_front() {
+        struct Probe(Cursor<Vec<u8>>, usize);
+        impl AsyncRead for Probe {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut [u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.1 = self.1.max(buf.len());
+                std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        let max = 64 * 1024 * 1024;
+        let mut rd = Probe(Cursor::new((max as u32).to_le_bytes().to_vec()), 0);
+        assert!(matches!(
+            block_on(read_frame(&mut rd, max)),
+            Err(FrameError::Io(_))
+        ));
+        assert!(rd.1 <= READ_CHUNK);
     }
 
     #[test]
