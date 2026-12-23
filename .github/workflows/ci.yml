@@ -119,10 +119,11 @@ jobs:
         env:
           CS_BIN: ${{ github.workspace }}/target/debug/compushare
           CS_MODEL: ${{ github.workspace }}/build/models/tiny-f32.gguf
+          CS_LOG: info,libp2p=warn,libp2p_kad=debug,cs_net=debug
         run: |
           cargo build -p compushare --locked
-          sudo --preserve-env=CS_BIN,CS_MODEL tools/nat_testbed.sh --nat cone
-          sudo --preserve-env=CS_BIN,CS_MODEL tools/nat_testbed.sh --nat symmetric
+          sudo --preserve-env=CS_BIN,CS_MODEL,CS_LOG tools/nat_testbed.sh --nat cone
+          sudo --preserve-env=CS_BIN,CS_MODEL,CS_LOG tools/nat_testbed.sh --nat symmetric
 
   engine-sanitizers:
     runs-on: ubuntu-24.04

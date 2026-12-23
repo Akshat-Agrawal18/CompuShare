@@ -66,8 +66,8 @@ cleanup() {
     if [[ $status -ne 0 ]]; then
         for f in "$WORK"/*.log; do
             [[ -f $f ]] || continue
-            echo "----- $(basename "$f") (last 25 lines)" >&2
-            tail -25 "$f" >&2
+            echo "----- $(basename "$f") (last 150 lines)" >&2
+            grep -v "listening address=" "$f" | tail -150 >&2
         done
     fi
     if [[ $KEEP == 1 ]]; then echo "logs kept in $WORK" >&2; else rm -rf "$WORK"; fi

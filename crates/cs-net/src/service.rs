@@ -544,14 +544,17 @@ impl NetHandle {
     /// every ready peer are queried directly over `/compushare/2/announce`.
     pub async fn find_records(&self, manifest: ManifestId) -> Vec<RecordInfo> {
         let mut peers: HashSet<PeerId> = self.dht_providers(&manifest).await.into_iter().collect();
+        tracing::debug!(count = peers.len(), "providers announced in the DHT");
         if let Ok(ready) = self.ready_peers().await {
             peers.extend(ready.into_iter().map(|(p, _)| p));
         }
         peers.remove(&self.local);
         let t = self.ready_timeout + self.announce_timeout;
         let queries = peers.into_iter().take(128).map(|p| async move {
-            if let Err(e) = tokio::time::timeout(t, self.query_records(p, Some(manifest))).await {
-                tracing::debug!(peer = %p, error = %e, "record query timed out");
+            match tokio::time::timeout(t, self.query_records(p, Some(manifest))).await {
+                Ok(Ok(n)) => tracing::debug!(peer = %p, records = n, "record query answered"),
+                Ok(Err(e)) => tracing::debug!(peer = %p, error = %e, "record query failed"),
+                Err(e) => tracing::debug!(peer = %p, error = %e, "record query timed out"),
             }
         });
         futures::future::join_all(queries).await;
@@ -2188,9 +2191,14 @@ impl State {
             kad::Event::InboundRequest {
                 request: kad::InboundRequest::AddProvider { record: Some(rec) },
             } => {
-                let ok = !self.is_private() || self.peer_ready(&rec.provider);
-                if ok && let Err(e) = self.swarm.behaviour_mut().kad.store_mut().add_provider(rec) {
+                let peer = rec.provider;
+                if self.is_private() && !self.peer_ready(&peer) {
+                    tracing::debug!(%peer, "DHT announcement from a peer not ready yet; ignored");
+                } else if let Err(e) = self.swarm.behaviour_mut().kad.store_mut().add_provider(rec)
+                {
                     tracing::debug!(error = %e, "provider record not stored");
+                } else {
+                    tracing::debug!(%peer, "DHT announcement stored");
                 }
             }
             _ => {}
