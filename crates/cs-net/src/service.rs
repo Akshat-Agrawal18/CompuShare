@@ -348,14 +348,20 @@ impl Network {
             retry: cfg.timeouts.relay_retry,
             redial_every: cfg.timeouts.redial,
         });
+        let mut in_flight = HashMap::new();
         for a in cfg.bootstrap.iter().chain(cfg.relays.iter()) {
             match peer_of(a) {
                 Some(p) if p != local => {
                     swarm.add_peer_address(p, a.clone());
-                    if let Err(e) =
-                        swarm.dial(DialOpts::peer_id(p).addresses(vec![a.clone()]).build())
-                    {
-                        tracing::warn!(addr = %a, error = %e, "cannot dial bootstrap peer");
+                    let opts = DialOpts::peer_id(p).addresses(vec![a.clone()]).build();
+                    let id = opts.connection_id();
+                    match swarm.dial(opts) {
+                        Ok(()) => {
+                            in_flight.insert(id, p);
+                        }
+                        Err(e) => {
+                            tracing::warn!(addr = %a, error = %e, "cannot dial bootstrap peer");
+                        }
                     }
                 }
                 Some(_) => {}
@@ -403,6 +409,7 @@ impl Network {
             last_bootstrap: None,
             reach,
             dialing: HashMap::new(),
+            in_flight,
             open: HashMap::new(),
             cfg,
         };
@@ -668,6 +675,8 @@ struct State {
     reach: Reach,
     /// Our own dials in progress.
     dialing: HashMap<PeerId, ConnectionId>,
+    /// Every outbound dial in progress, ours and the behaviours'.
+    in_flight: HashMap<ConnectionId, PeerId>,
     /// Requests in flight, in either direction.
     open: HashMap<Exchange, PeerId>,
 }
@@ -1043,7 +1052,7 @@ impl State {
                 continue;
             }
             let opts = DialOpts::peer_id(p).addresses(addrs).build();
-            if let Err(e) = self.swarm.dial(opts) {
+            if let Err(e) = self.start_dial(p, opts) {
                 tracing::debug!(peer = %p, error = %e, "cannot redial bootstrap peer");
             }
         }
@@ -1103,7 +1112,7 @@ impl State {
             .extend_addresses_through_behaviour()
             .build();
         let id = opts.connection_id();
-        match self.swarm.dial(opts) {
+        match self.start_dial(peer, opts) {
             Ok(()) => {
                 self.dialing.insert(peer, id);
                 Ok(())
@@ -1111,6 +1120,14 @@ impl State {
             Err(DialError::DialPeerConditionFalse(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Start a dial and remember it until it connects or fails.
+    fn start_dial(&mut self, peer: PeerId, opts: DialOpts) -> Result<(), DialError> {
+        let id = opts.connection_id();
+        self.swarm.dial(opts)?;
+        self.in_flight.insert(id, peer);
+        Ok(())
     }
 
     /// Let requests to a ready peer go ahead.
@@ -1421,12 +1438,21 @@ impl State {
                     tracing::debug!(%relay, ?reason, "no slot on this relay for now");
                 }
             }
+            SwarmEvent::Dialing {
+                peer_id: Some(p),
+                connection_id,
+            } => {
+                self.in_flight.insert(connection_id, p);
+            }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
                 connection_id,
                 endpoint,
                 ..
-            } => self.on_connected(peer_id, connection_id, &endpoint),
+            } => {
+                self.in_flight.remove(&connection_id);
+                self.on_connected(peer_id, connection_id, &endpoint);
+            }
             SwarmEvent::ConnectionClosed {
                 peer_id,
                 connection_id,
@@ -1452,12 +1478,14 @@ impl State {
                 peer_id: Some(p),
                 error,
             } => {
+                self.in_flight.remove(&connection_id);
                 if self.dialing.get(&p) == Some(&connection_id) {
                     self.dialing.remove(&p);
                 }
-                // While our dial is pending, the failure of another says
-                // nothing about whether the peer can be reached.
-                if !self.dialing.contains_key(&p)
+                // Another dial still in progress may yet connect, so only
+                // the last failure says the peer cannot be reached. Dials of
+                // one peer collide on macOS, where the second one fails.
+                if !self.in_flight.values().any(|q| *q == p)
                     && !self.swarm.is_connected(&p)
                     && let Some(ws) = self.waiters.remove(&p)
                 {
