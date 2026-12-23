@@ -23,6 +23,7 @@ use crate::NetError;
 use crate::auth::{self, AuthRequest, AuthResponse};
 use crate::codec::FramedCodec;
 use crate::config::{NetConfig, SwarmMode};
+use crate::direct::DirectOnly;
 use crate::gate::Gated;
 use crate::records::public_swarm_id;
 
@@ -43,7 +44,9 @@ pub(crate) struct Behaviour {
     pub ping: ping::Behaviour,
     pub kad: Gated<kad::Behaviour<MemoryStore>>,
     pub relay_client: relay::client::Behaviour,
-    pub relay_server: Toggle<relay::Behaviour>,
+    /// Gated like the request protocols: in a private swarm only members
+    /// can reserve a slot or open a circuit.
+    pub relay_server: Toggle<Gated<DirectOnly<relay::Behaviour>>>,
     pub dcutr: dcutr::Behaviour,
     pub autonat: autonat::Behaviour,
     // Gated: in a private swarm these refuse inbound streams from a peer
@@ -56,6 +59,27 @@ pub(crate) struct Behaviour {
     pub chunk: Gated<Rr<ChunkRequest, ChunkResponse>>,
     pub announce: Gated<Rr<AnnounceRequest, AnnounceResponse>>,
     pub auth: Rr<AuthRequest, AuthResponse>,
+}
+
+/// What this node offers as a relay. Circuits carry model traffic until (or
+/// instead of) a direct connection, so the library's defaults (128 KiB and
+/// two minutes per circuit) would break every session.
+fn relay_config(public: bool) -> relay::Config {
+    let mut c = relay::Config::default();
+    if public {
+        // Strangers: bounded, but enough for a session's hidden states.
+        c.max_circuits = 64;
+        c.max_circuits_per_peer = 8;
+        c.max_circuit_duration = Duration::from_secs(3600);
+        c.max_circuit_bytes = 512 * 1024 * 1024;
+    } else {
+        // Members of the same swarm.
+        c.max_circuits = 512;
+        c.max_circuits_per_peer = 64;
+        c.max_circuit_duration = Duration::from_secs(24 * 3600);
+        c.max_circuit_bytes = 0; // unlimited
+    }
+    c
 }
 
 /// Inbound auth streams per connection. One is enough for the handshake;
@@ -104,7 +128,10 @@ impl Behaviour {
 
         let identify = identify::Behaviour::new(
             identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())
-                .with_agent_version(format!("compushare/{}", env!("CARGO_PKG_VERSION"))),
+                .with_agent_version(format!("compushare/{}", env!("CARGO_PKG_VERSION")))
+                // A relay reservation adds an address after the peers that
+                // will hand it out have already asked.
+                .with_push_listen_addr_updates(true),
         );
 
         let mut kc = kad::Config::new(kad_protocol(cfg)?);
@@ -136,10 +163,10 @@ impl Behaviour {
         });
 
         let open = matches!(cfg.mode, SwarmMode::Public);
-        let relay_server = Toggle::from(
-            cfg.relay_server
-                .then(|| relay::Behaviour::new(peer_id, relay::Config::default())),
-        );
+        let relay_server = Toggle::from(cfg.relay_server.then(|| {
+            let server = relay::Behaviour::new(peer_id, relay_config(open));
+            Gated::new(DirectOnly(server), open)
+        }));
 
         Ok(Self {
             limits: connection_limits::Behaviour::new(limits),

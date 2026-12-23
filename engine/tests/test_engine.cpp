@@ -9,6 +9,13 @@ using namespace cstest;
 namespace {
 
 constexpr float kTight = 1e-5f;
+// For comparisons where one side ran the same rows through different CPU
+// kernels (one row against several, sequential against batched). The KV cache
+// is f16, so a difference in the last f32 bit can round a cached value the
+// other way, and the output then moves by up to about 2e-3 (seen on Arm
+// without i8mm, as on Apple M1). With an f32 cache the same comparisons agree
+// to 3e-6. A wrong position or cache row is off by far more than this.
+constexpr float kKvRounding = 4e-3f;
 
 std::vector<float> run_blocks(const std::string& file, uint32_t ls, uint32_t le,
                               const std::vector<float>& x, uint32_t n_ctx = 256) {
@@ -198,10 +205,7 @@ TEST(incremental_equals_full) {
             inc.insert(inc.end(), y.begin(), y.end());
         }
         std::printf("    %s incremental max diff %g / %g\n", name, double(max_abs_diff(full, inc)), double(max_abs(full)));
-        // Single-row and batched matmuls use different CPU kernels; their tiny
-        // f32 differences can flip f16 roundings of the KV cache. 1e-3 is f16
-        // precision.
-        CHECK_MSG(max_abs_diff(full, inc) <= 1e-3f * max_abs(full), name);
+        CHECK_MSG(max_abs_diff(full, inc) <= kKvRounding * max_abs(full), name);
     }
 }
 
@@ -220,7 +224,7 @@ TEST(truncation_and_regeneration) {
     std::vector<float> ref_in = rows(a, E, 0, 6);
     ref_in.insert(ref_in.end(), b.begin(), b.end());
     const auto ref = run_blocks(f, 0, 4, ref_in, 32);
-    CHECK(max_abs_diff(y, rows(ref, E, 6, 4)) <= 1e-3f * max_abs(ref));
+    CHECK(max_abs_diff(y, rows(ref, E, 6, 4)) <= kKvRounding * max_abs(ref));
     // pos 0 replays from scratch (failover replay)
     const auto again = c.forward(sid(2), 0, ref_in);
     CHECK(max_abs_diff(again, ref) <= kTight * max_abs(ref));
@@ -367,7 +371,7 @@ TEST(long_prefill_is_chunked) {
     auto y = c.forward(sid(1), 0, rows(x, E, 0, 700));
     const auto z = c.forward(sid(1), 700, rows(x, E, 700, N - 700));
     y.insert(y.end(), z.begin(), z.end());
-    CHECK(max_abs_diff(once, y) <= 1e-3f * max_abs(once));
+    CHECK(max_abs_diff(once, y) <= kKvRounding * max_abs(once));
 }
 
 TEST(head_mode) {
@@ -452,7 +456,7 @@ struct Pair {
 void check_close(const std::vector<float>& want, const std::vector<float>& got, const std::string& what) {
     const float d = max_abs_diff(want, got);
     std::printf("    %s: max diff %g / %g\n", what.c_str(), double(d), double(max_abs(want)));
-    CHECK_MSG(d <= kTight * std::max(1.0f, max_abs(want)), what);
+    CHECK_MSG(d <= kKvRounding * std::max(1.0f, max_abs(want)), what);
 }
 
 }  // namespace

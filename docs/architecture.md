@@ -16,7 +16,7 @@ providers can see, read [privacy.md](privacy.md).
 | --- | --- | --- |
 | `compushare` | Rust | The one binary users run: CLI, node, local API. Built from `crates/compushare`. |
 | `cs-node` | Rust | Provider service, route planning, layer placement, first-hand peer stats, model data serving. |
-| `cs-net` | Rust | rust-libp2p swarm: QUIC (TCP fallback), Noise, Yamux, Kademlia, relay client, DCUtR, AutoNAT, the membership handshake, rate limits. |
+| `cs-net` | Rust | rust-libp2p swarm: QUIC (TCP fallback), Noise, Yamux, Kademlia, relay client and server, DCUtR hole punching, AutoNAT, the membership handshake, rate limits. |
 | `cs-proto` | Rust | Canonical wire encoding, frame limits, signed provider records. |
 | `cs-identity` | Rust | Ed25519 keys, swarm authority, membership certificates, revocation lists, invite tokens, pnet pre-shared keys. |
 | `cs-models` | Rust | GGUF reader, signed manifests with a BLAKE3 hash per tensor, publisher keyring, verified resumable downloads, content-addressed store, slice assembly. |
@@ -153,7 +153,7 @@ See [0003](decisions/0003-throughput-batching-speculative.md) and
  compushare (one process, tokio)
  ├── network task (cs-net): libp2p swarm, auth gate, rate limits
  ├── node logic (cs-node): provider service or consumer pipeline, routing, stats
- ├── local API (consumer, 127.0.0.1 only)            [planned: compushare serve]
+ ├── local API (consumer, 127.0.0.1 only)            [compushare serve]
  └── child: cs-engine --sandbox                      one per loaded slice
         stdin  <- requests (CSE1 frames)
         stdout -> responses

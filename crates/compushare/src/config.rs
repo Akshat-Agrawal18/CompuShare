@@ -94,10 +94,18 @@ pub struct NetSection {
     pub listen: Vec<String>,
     /// Extra bootstrap peers (`/.../p2p/<id>`).
     pub bootstrap: Vec<String>,
-    /// Relays to reserve circuits on.
+    /// Relays to reserve circuits on (kept even when this node is
+    /// reachable directly).
     pub relays: Vec<String>,
-    /// Serve as a relay.
-    pub relay_server: bool,
+    /// When this node has no public address, reserve a circuit on a
+    /// bootstrap or other reachable peer so that others can reach it.
+    pub auto_relay: bool,
+    /// Relay for others once this node has a public address. Unset: yes in
+    /// a private swarm, no on the public network.
+    pub relay_server: Option<bool>,
+    /// Public addresses of this node (a server, or a port forwarded on the
+    /// router), as multiaddrs.
+    pub external_addresses: Vec<String>,
     /// Use the public network by default instead of the private swarm.
     pub public: bool,
     /// Bootstrap peers for the public network.
@@ -117,7 +125,9 @@ impl Default for NetSection {
             ],
             bootstrap: Vec::new(),
             relays: Vec::new(),
-            relay_server: false,
+            auto_relay: true,
+            relay_server: None,
+            external_addresses: Vec::new(),
             public: false,
             public_bootstrap: Vec::new(),
             kad_server: None,

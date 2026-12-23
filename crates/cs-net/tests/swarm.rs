@@ -344,3 +344,52 @@ async fn non_member_is_rejected_on_both_sides() {
         c.shutdown().await;
     }
 }
+
+/// A peer dialed over TCP and QUIC at once can see two connections, one of
+/// which closes right away. The handshake must complete on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn membership_completes_when_one_of_two_connections_closes() {
+    const PEERS: u64 = 24;
+    let auth = SwarmAuthority::new(Keypair::from_seed(&[1; 32]));
+    let both = |mode| {
+        let mut cfg = NetConfig::localhost(mode);
+        cfg.enable_quic = true;
+        cfg.listen
+            .push("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap());
+        cfg.timeouts.auth = Duration::from_secs(10);
+        cfg
+    };
+    let hub_key = Keypair::generate().unwrap();
+    let cfg = both(private(&auth, &hub_key, Role::Provider, 1, None));
+    let hub = Network::start(&hub_key, cfg, Arc::new(NoHandler))
+        .await
+        .unwrap();
+    let mut addrs = Vec::new();
+    while addrs.len() < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        addrs = hub.listen_addrs().await.unwrap();
+    }
+
+    let mut peers = Vec::new();
+    for i in 0..PEERS {
+        let k = Keypair::generate().unwrap();
+        let cfg = both(private(&auth, &k, Role::Provider, 2 + i, None));
+        let n = Network::start(&k, cfg, Arc::new(NoHandler)).await.unwrap();
+        for a in &addrs {
+            n.add_address(hub.local_peer_id(), a.clone()).await.unwrap();
+        }
+        peers.push(n);
+    }
+    let waits = peers.iter().map(|n| {
+        let (hub, n) = (hub.clone(), n.clone());
+        async move {
+            n.ready(hub.local_peer_id()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(8), hub.ready(n.local_peer_id()))
+                .await
+                .is_ok_and(|r| r.is_ok())
+        }
+    });
+    let results = futures::future::join_all(waits).await;
+    let stuck = results.iter().filter(|ok| !**ok).count();
+    assert_eq!(stuck, 0, "{stuck} of {PEERS} handshakes stayed half done");
+}

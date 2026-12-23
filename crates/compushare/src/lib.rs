@@ -49,6 +49,10 @@ pub struct NetArgs {
     /// Extra bootstrap peer (multiaddr with /p2p/); repeatable.
     #[arg(long)]
     pub bootstrap: Vec<String>,
+    /// Public address of this machine (a server, or a port forwarded on the
+    /// router), as a multiaddr; repeatable.
+    #[arg(long)]
+    pub external_address: Vec<String>,
 }
 
 impl From<&NetArgs> for NetOpts {
@@ -58,6 +62,8 @@ impl From<&NetArgs> for NetOpts {
             yes: a.yes,
             listen: a.listen.clone(),
             bootstrap: a.bootstrap.clone(),
+            external: a.external_address.clone(),
+            relay: false,
         }
     }
 }
@@ -141,6 +147,13 @@ pub enum Cmd {
         /// Join a private swarm with this invite first.
         #[arg(long)]
         swarm: Option<String>,
+        /// Network flags.
+        #[command(flatten)]
+        net: NetArgs,
+    },
+    /// Help others find and reach each other: a bootstrap and relay point
+    /// on a machine with a public address. Serves no model.
+    Relay {
         /// Network flags.
         #[command(flatten)]
         net: NetArgs,
@@ -297,7 +310,7 @@ pub enum ModelsCmd {
 /// long-running commands).
 pub fn init_logging(cmd: &Cmd) {
     let default = match cmd {
-        Cmd::Provide { .. } | Cmd::Serve { .. } => "info",
+        Cmd::Provide { .. } | Cmd::Serve { .. } | Cmd::Relay { .. } => "info",
         _ => "warn",
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -338,6 +351,10 @@ pub async fn run(cli: Cli) -> Result<()> {
                 },
             )
             .await
+        }
+        Cmd::Relay { net } => {
+            let cfg = Config::load(&paths)?;
+            node::relay(&paths, cfg, (&net).into()).await
         }
         Cmd::Chat {
             model,

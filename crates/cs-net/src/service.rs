@@ -12,13 +12,15 @@ use cs_proto::relay::{RelayRequest, RelayResponse};
 use cs_proto::session::{SessionRequest, SessionResponse};
 use cs_proto::{ErrorCode, ErrorMsg, ManifestId, PeerKey, SwarmId};
 use futures::StreamExt;
+use libp2p::autonat::NatStatus;
 use libp2p::core::ConnectedPoint;
+use libp2p::core::transport::ListenerId;
 use libp2p::kad::{self, QueryId, RecordKey};
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self as rr, OutboundRequestId, ResponseChannel};
-use libp2p::swarm::SwarmEvent;
-use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::{Multiaddr, PeerId, Swarm, identify};
+use libp2p::request_response::{self as rr, InboundRequestId, OutboundRequestId, ResponseChannel};
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+use libp2p::swarm::{ConnectionId, DialError, SwarmEvent};
+use libp2p::{Multiaddr, PeerId, Swarm, dcutr, identify, ping};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use crate::auth::{AuthRequest, AuthResponse, Gate};
@@ -26,6 +28,7 @@ use crate::behaviour::{Behaviour, BehaviourEvent, build_swarm};
 use crate::config::{NetConfig, SwarmMode};
 use crate::keys::{key_from_peer_id, libp2p_keypair};
 use crate::ratelimit::{Rate, RateLimiter};
+use crate::reach::{Reach, ReachConfig, circuit_base, is_global, is_loopback, is_relayed};
 use crate::records::{RecordBook, RecordInfo, ip_prefix, manifest_key, public_swarm_id, range_key};
 use crate::{NetError, unix_now};
 
@@ -85,6 +88,24 @@ pub struct NoHandler;
 
 impl InboundHandler for NoHandler {}
 
+/// How others can reach this node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reachability {
+    /// It has a public address (configured, or confirmed by AutoNAT).
+    pub public: bool,
+    /// Relays that hold a slot for it.
+    pub relays: Vec<PeerId>,
+}
+
+/// The established connections to one peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerPaths {
+    /// Connections straight to the peer.
+    pub direct: usize,
+    /// Connections through a relay.
+    pub relayed: usize,
+}
+
 /// Things that happened on the network.
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -110,6 +131,8 @@ pub enum NetEvent {
     RevocationsUpdated(Box<SignedRevocationList>),
     /// Now listening on an address.
     NewListenAddr(Multiaddr),
+    /// A relay holds a slot for this node: others can reach it there.
+    RelayReserved(PeerId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,6 +146,20 @@ enum Proto {
     ChunkBytes,
     Announce,
 }
+
+/// A request that has not been answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Exchange {
+    In(Proto, InboundRequestId),
+    Out(Proto, OutboundRequestId),
+}
+
+/// A connection must be confirmed direct, and the peer ready, this long
+/// before the relayed connection it replaces is closed, so that whatever was
+/// last written to the relayed one is on its way.
+const SETTLE: Duration = Duration::from_millis(500);
+/// Membership handshakes sent again on another connection, per peer.
+const MAX_AUTH_RETRIES: u8 = 3;
 
 type Reply<T> = oneshot::Sender<Result<T, NetError>>;
 
@@ -180,6 +217,13 @@ enum Command {
     ListenAddrs {
         reply: oneshot::Sender<Vec<Multiaddr>>,
     },
+    Reachability {
+        reply: oneshot::Sender<Reachability>,
+    },
+    Paths {
+        peer: PeerId,
+        reply: oneshot::Sender<PeerPaths>,
+    },
     Disconnect {
         peer: PeerId,
     },
@@ -213,11 +257,25 @@ struct PeerState {
     ip_prefix: Option<String>,
     auth: AuthState,
     auth_sent: bool,
+    /// Handshakes sent again because their connection closed under them.
+    auth_retries: u8,
     listen_addrs: Vec<Multiaddr>,
     /// We verified their certificate.
     verified: Option<Member>,
     /// They accepted ours (their response to our auth request was Ok).
     accepted_us: bool,
+    ready_since: Option<Instant>,
+    /// Connections through a relay.
+    relayed: Vec<ConnectionId>,
+    /// Connections straight to the peer.
+    direct: Vec<ConnectionId>,
+    /// Since when the peer has been heard on a direct connection, which
+    /// shows that its end of it is up.
+    direct_heard: Option<Instant>,
+    /// The address we dialed directly, if we did.
+    dialed: Option<Multiaddr>,
+    /// It is on this machine.
+    local: bool,
 }
 
 impl PeerState {
@@ -278,25 +336,38 @@ impl Network {
             SwarmMode::Public => None,
         };
         let swarm_id = gate.as_ref().map_or_else(public_swarm_id, Gate::swarm_id);
+        for a in &cfg.external_addresses {
+            swarm.add_external_address(a.clone());
+        }
+        let reach = Reach::new(ReachConfig {
+            local,
+            bootstrap: &cfg.bootstrap,
+            relays: &cfg.relays,
+            auto_relay: cfg.auto_relay,
+            configured_public: !cfg.external_addresses.is_empty(),
+            retry: cfg.timeouts.relay_retry,
+            redial_every: cfg.timeouts.redial,
+        });
+        let mut in_flight = HashMap::new();
         for a in cfg.bootstrap.iter().chain(cfg.relays.iter()) {
             match peer_of(a) {
                 Some(p) if p != local => {
                     swarm.add_peer_address(p, a.clone());
-                    if let Err(e) =
-                        swarm.dial(DialOpts::peer_id(p).addresses(vec![a.clone()]).build())
-                    {
-                        tracing::warn!(addr = %a, error = %e, "cannot dial bootstrap peer");
+                    let opts = DialOpts::peer_id(p).addresses(vec![a.clone()]).build();
+                    let id = opts.connection_id();
+                    match swarm.dial(opts) {
+                        Ok(()) => {
+                            in_flight.insert(id, p);
+                        }
+                        Err(e) => {
+                            tracing::warn!(addr = %a, error = %e, "cannot dial bootstrap peer");
+                        }
                     }
                 }
                 Some(_) => {}
                 None => {
                     tracing::warn!(addr = %a, "bootstrap address lacks /p2p/<peer id>; ignored")
                 }
-            }
-        }
-        for r in &cfg.relays {
-            if let Err(e) = swarm.listen_on(r.clone().with(Protocol::P2pCircuit)) {
-                tracing::warn!(relay = %r, error = %e, "cannot listen through relay");
             }
         }
         let (tx, rx) = mpsc::channel(1024);
@@ -307,7 +378,7 @@ impl Network {
             local,
             swarm_id,
             events: events.clone(),
-            ready_timeout: cfg.timeouts.auth + cfg.timeouts.dial,
+            ready_timeout: cfg.timeouts.auth + cfg.timeouts.dial + cfg.timeouts.punch,
             query_timeout: cfg.timeouts.kad_query,
             announce_timeout: cfg.timeouts.announce,
         };
@@ -336,6 +407,10 @@ impl Network {
             swarm_id,
             last_prune: Instant::now(),
             last_bootstrap: None,
+            reach,
+            dialing: HashMap::new(),
+            in_flight,
+            open: HashMap::new(),
             cfg,
         };
         tokio::spawn(st.run(rx, replies_rx));
@@ -469,14 +544,17 @@ impl NetHandle {
     /// every ready peer are queried directly over `/compushare/2/announce`.
     pub async fn find_records(&self, manifest: ManifestId) -> Vec<RecordInfo> {
         let mut peers: HashSet<PeerId> = self.dht_providers(&manifest).await.into_iter().collect();
+        tracing::debug!(count = peers.len(), "providers announced in the DHT");
         if let Ok(ready) = self.ready_peers().await {
             peers.extend(ready.into_iter().map(|(p, _)| p));
         }
         peers.remove(&self.local);
         let t = self.ready_timeout + self.announce_timeout;
         let queries = peers.into_iter().take(128).map(|p| async move {
-            if let Err(e) = tokio::time::timeout(t, self.query_records(p, Some(manifest))).await {
-                tracing::debug!(peer = %p, error = %e, "record query timed out");
+            match tokio::time::timeout(t, self.query_records(p, Some(manifest))).await {
+                Ok(Ok(n)) => tracing::debug!(peer = %p, records = n, "record query answered"),
+                Ok(Err(e)) => tracing::debug!(peer = %p, error = %e, "record query failed"),
+                Err(e) => tracing::debug!(peer = %p, error = %e, "record query timed out"),
             }
         });
         futures::future::join_all(queries).await;
@@ -509,6 +587,16 @@ impl NetHandle {
     /// Addresses this node listens on.
     pub async fn listen_addrs(&self) -> Result<Vec<Multiaddr>, NetError> {
         self.call(|reply| Command::ListenAddrs { reply }).await
+    }
+
+    /// Whether and how others can reach this node.
+    pub async fn reachability(&self) -> Result<Reachability, NetError> {
+        self.call(|reply| Command::Reachability { reply }).await
+    }
+
+    /// The connections to `peer`, direct and relayed.
+    pub async fn paths(&self, peer: PeerId) -> Result<PeerPaths, NetError> {
+        self.call(|reply| Command::Paths { peer, reply }).await
     }
 
     /// Wait until the node listens on at least one address.
@@ -587,6 +675,13 @@ struct State {
     swarm_id: SwarmId,
     last_prune: Instant,
     last_bootstrap: Option<Instant>,
+    reach: Reach,
+    /// Our own dials in progress.
+    dialing: HashMap<PeerId, ConnectionId>,
+    /// Every outbound dial in progress, ours and the behaviours'.
+    in_flight: HashMap<ConnectionId, PeerId>,
+    /// Requests in flight, in either direction.
+    open: HashMap<Exchange, PeerId>,
 }
 
 impl State {
@@ -643,7 +738,7 @@ impl State {
     fn on_command(&mut self, c: Command) {
         match c {
             Command::Ready { peer, reply } => {
-                if self.peer_ready(&peer) {
+                if self.peer_ready(&peer) && !self.reach.waiting(&peer) {
                     let _ = reply.send(Ok(()));
                     return;
                 }
@@ -651,17 +746,15 @@ impl State {
                     let _ = reply.send(Err(NetError::Unauthorized(peer)));
                     return;
                 }
-                if !self.swarm.is_connected(&peer) {
-                    match self.swarm.dial(DialOpts::peer_id(peer).build()) {
-                        Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
-                        Err(e) => {
-                            let _ = reply.send(Err(NetError::Dial {
-                                peer: peer.to_string(),
-                                reason: e.to_string(),
-                            }));
-                            return;
-                        }
-                    }
+                if !self.swarm.is_connected(&peer)
+                    && !self.dialing.contains_key(&peer)
+                    && let Err(e) = self.dial(peer)
+                {
+                    let _ = reply.send(Err(NetError::Dial {
+                        peer: peer.to_string(),
+                        reason: e.to_string(),
+                    }));
+                    return;
                 }
                 self.waiters.entry(peer).or_default().push(reply);
             }
@@ -672,6 +765,7 @@ impl State {
                     return;
                 }
                 let id = self.swarm.behaviour_mut().session.send_request(&peer, req);
+                self.open.insert(Exchange::Out(Proto::Session, id), peer);
                 self.out_session.insert(id, reply);
             }
             Command::Forward { peer, req, reply } => {
@@ -680,6 +774,7 @@ impl State {
                     return;
                 }
                 let id = self.swarm.behaviour_mut().forward.send_request(&peer, req);
+                self.open.insert(Exchange::Out(Proto::Forward, id), peer);
                 self.out_forward.insert(id, reply);
             }
             Command::Relay { peer, req, reply } => {
@@ -688,6 +783,7 @@ impl State {
                     return;
                 }
                 let id = self.swarm.behaviour_mut().relay.send_request(&peer, req);
+                self.open.insert(Exchange::Out(Proto::Relay, id), peer);
                 self.out_relay.insert(id, reply);
             }
             Command::Chunk { peer, req, reply } => {
@@ -696,6 +792,7 @@ impl State {
                     return;
                 }
                 let id = self.swarm.behaviour_mut().chunk.send_request(&peer, req);
+                self.open.insert(Exchange::Out(Proto::Chunk, id), peer);
                 self.out_chunk.insert(id, reply);
             }
             Command::AnnounceQuery {
@@ -713,6 +810,7 @@ impl State {
                         manifest_id: manifest,
                     },
                 );
+                self.open.insert(Exchange::Out(Proto::Announce, id), peer);
                 self.out_announce.insert(id, (peer, Some(reply)));
             }
             Command::GetProviders { key, reply } => {
@@ -747,6 +845,25 @@ impl State {
             }
             Command::ListenAddrs { reply } => {
                 let _ = reply.send(self.swarm.listeners().cloned().collect());
+            }
+            Command::Reachability { reply } => {
+                let mut relays: Vec<PeerId> = self.reach.active_relays().collect();
+                relays.sort();
+                relays.dedup();
+                let _ = reply.send(Reachability {
+                    public: self.reach.is_public(),
+                    relays,
+                });
+            }
+            Command::Paths { peer, reply } => {
+                let p = self
+                    .peers
+                    .get(&peer)
+                    .map_or_else(PeerPaths::default, |s| PeerPaths {
+                        direct: s.direct.len(),
+                        relayed: s.relayed.len(),
+                    });
+                let _ = reply.send(p);
             }
             Command::Disconnect { peer } => {
                 let _ = self.swarm.disconnect_peer_id(peer);
@@ -813,6 +930,7 @@ impl State {
             .behaviour_mut()
             .announce
             .send_request(&peer, AnnounceRequest::Push(recs));
+        self.open.insert(Exchange::Out(Proto::Announce, id), peer);
         self.out_announce.insert(id, (peer, None));
     }
 
@@ -920,9 +1038,165 @@ impl State {
         let due = self
             .last_bootstrap
             .is_none_or(|t| now.duration_since(t) > Duration::from_secs(300));
-        if due && self.peers.values().any(PeerState::ready) {
-            let _ = self.swarm.behaviour_mut().kad.bootstrap();
+        if due
+            && self.peers.values().any(PeerState::ready)
+            && self.swarm.behaviour_mut().kad.bootstrap().is_ok()
+        {
             self.last_bootstrap = Some(now);
+        }
+        self.maintain_reach(now);
+    }
+
+    // ---- reachability ------------------------------------------------------
+
+    fn maintain_reach(&mut self, now: Instant) {
+        for (p, addrs) in self.reach.seeds_due(now) {
+            if self.swarm.is_connected(&p) || self.blocked_until.contains_key(&p) {
+                continue;
+            }
+            let opts = DialOpts::peer_id(p).addresses(addrs).build();
+            if let Err(e) = self.start_dial(p, opts) {
+                tracing::debug!(peer = %p, error = %e, "cannot redial bootstrap peer");
+            }
+        }
+        for id in self.reach.surplus() {
+            tracing::info!("reachable directly; giving up a relay slot");
+            self.swarm.remove_listener(id);
+        }
+        for (relay, addr) in self.reach.plan(now, &self.relay_candidates()) {
+            match self.swarm.listen_on(circuit_base(&addr, relay)) {
+                Ok(id) => self.reach.listening(id, relay),
+                Err(e) => {
+                    tracing::debug!(%relay, error = %e, "cannot listen through relay");
+                    self.reach.refused(relay, now);
+                }
+            }
+        }
+        for p in self.reach.expired(now) {
+            tracing::debug!(peer = %p, "no direct connection yet; using the relay");
+            self.release(p);
+        }
+        let both: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, s)| !s.relayed.is_empty() && s.direct_heard.is_some())
+            .map(|(p, _)| *p)
+            .collect();
+        for p in both {
+            self.drop_relayed(p, now);
+        }
+    }
+
+    /// Authenticated peers that can be reached directly and may relay, with
+    /// an address for each: bootstrap and relay peers first.
+    fn relay_candidates(&self) -> Vec<(PeerId, Multiaddr)> {
+        let mut out: Vec<(bool, PeerId, Multiaddr)> = self
+            .peers
+            .iter()
+            .filter(|(_, s)| s.ready() && !s.direct.is_empty())
+            .filter_map(|(p, s)| match self.reach.seed_addr(p) {
+                Some(a) => Some((false, *p, a.clone())),
+                None => {
+                    let a = s.dialed.as_ref().filter(|a| is_global(a))?;
+                    Some((true, *p, a.clone()))
+                }
+            })
+            .collect();
+        out.sort_by_key(|(not_seed, p, _)| (*not_seed, *p));
+        out.into_iter().map(|(_, p, a)| (p, a)).collect()
+    }
+
+    /// Dial `peer` at the addresses known for it and through our relays.
+    fn dial(&mut self, peer: PeerId) -> Result<(), DialError> {
+        let circuits = self.reach.circuit_addrs(peer, &self.relay_candidates());
+        let opts = DialOpts::peer_id(peer)
+            .condition(PeerCondition::Disconnected)
+            .addresses(circuits)
+            .extend_addresses_through_behaviour()
+            .build();
+        let id = opts.connection_id();
+        match self.start_dial(peer, opts) {
+            Ok(()) => {
+                self.dialing.insert(peer, id);
+                Ok(())
+            }
+            Err(DialError::DialPeerConditionFalse(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Start a dial and remember it until it connects or fails.
+    fn start_dial(&mut self, peer: PeerId, opts: DialOpts) -> Result<(), DialError> {
+        let id = opts.connection_id();
+        self.swarm.dial(opts)?;
+        self.in_flight.insert(id, peer);
+        Ok(())
+    }
+
+    /// Let requests to a ready peer go ahead.
+    fn release(&mut self, peer: PeerId) {
+        self.reach.stop_waiting(&peer);
+        if !self.peer_ready(&peer) {
+            return;
+        }
+        if let Some(ws) = self.waiters.remove(&peer) {
+            for w in ws {
+                let _ = w.send(Ok(()));
+            }
+        }
+    }
+
+    /// Something arrived from `peer` on connection `id`.
+    fn heard_on(&mut self, peer: PeerId, id: ConnectionId) {
+        if let Some(s) = self.peers.get_mut(&peer)
+            && s.direct.contains(&id)
+            && s.direct_heard.is_none()
+        {
+            s.direct_heard = Some(Instant::now());
+        }
+    }
+
+    /// Close the relayed connections a direct one has replaced, once nothing
+    /// they might carry is in flight. Requests would otherwise keep being
+    /// spread over both.
+    fn drop_relayed(&mut self, peer: PeerId, now: Instant) {
+        let Some(s) = self.peers.get(&peer) else {
+            return;
+        };
+        let settled = |t: Option<Instant>| t.is_some_and(|t| now.duration_since(t) >= SETTLE);
+        if !settled(s.direct_heard)
+            || !settled(s.ready_since)
+            || self.open.values().any(|p| *p == peer)
+        {
+            return;
+        }
+        for id in s.relayed.clone() {
+            self.swarm.close_connection(id);
+        }
+    }
+
+    /// Note a request or its answer, so that connections in use are not
+    /// closed under it.
+    fn track<Rq, Rs>(&mut self, proto: Proto, e: &rr::Event<Rq, Rs>) {
+        match e {
+            rr::Event::Message {
+                peer,
+                message: rr::Message::Request { request_id, .. },
+                ..
+            } => {
+                self.open.insert(Exchange::In(proto, *request_id), *peer);
+            }
+            rr::Event::Message {
+                message: rr::Message::Response { request_id, .. },
+                ..
+            }
+            | rr::Event::OutboundFailure { request_id, .. } => {
+                self.open.remove(&Exchange::Out(proto, *request_id));
+            }
+            rr::Event::ResponseSent { request_id, .. }
+            | rr::Event::InboundFailure { request_id, .. } => {
+                self.open.remove(&Exchange::In(proto, *request_id));
+            }
         }
     }
 
@@ -943,6 +1217,10 @@ impl State {
         };
         if s.accepted_us {
             self.mark_ready(peer, Some(m));
+        } else {
+            // Their request arrived, so a connection works: if ours was
+            // lost, ask now. Does nothing while one is in flight.
+            self.send_auth(peer);
         }
     }
 
@@ -967,6 +1245,9 @@ impl State {
         b.relay.open(peer);
         b.chunk.open(peer);
         b.announce.open(peer);
+        if let Some(r) = b.relay_server.as_mut() {
+            r.open(peer);
+        }
     }
 
     fn close_gates(&mut self, peer: &PeerId) {
@@ -977,6 +1258,9 @@ impl State {
         b.relay.close(peer);
         b.chunk.close(peer);
         b.announce.close(peer);
+        if let Some(r) = b.relay_server.as_mut() {
+            r.close(peer);
+        }
     }
 
     fn mark_ready(&mut self, peer: PeerId, member: Option<Member>) {
@@ -991,16 +1275,18 @@ impl State {
             Some(m) => AuthState::Member(m),
             None => AuthState::Public,
         };
+        s.ready_since = Some(Instant::now());
+        // A relayed connection may be about to be replaced by a direct one.
+        let relayed = !s.relayed.is_empty();
         let addrs = s.listen_addrs.clone();
         for a in addrs {
             self.swarm.behaviour_mut().kad.add_address(&peer, a);
         }
         tracing::info!(%peer, ?role, "peer ready");
         self.emit(NetEvent::PeerReady { peer, role });
-        if let Some(ws) = self.waiters.remove(&peer) {
-            for w in ws {
-                let _ = w.send(Ok(()));
-            }
+        let punch = self.cfg.timeouts.punch;
+        if !(relayed && self.reach.wait_for_direct(peer, Instant::now(), punch)) {
+            self.release(peer);
         }
         self.push_records(peer);
     }
@@ -1015,6 +1301,7 @@ impl State {
         self.close_gates(&peer);
         self.swarm.behaviour_mut().kad.remove_peer(&peer);
         self.book.remove_peer(&peer);
+        self.reach.stop_waiting(&peer);
         self.blocked_until
             .insert(peer, Instant::now() + self.cfg.reject_block);
         if let Some(ws) = self.waiters.remove(&peer) {
@@ -1080,6 +1367,7 @@ impl State {
             .behaviour_mut()
             .auth
             .send_request(&peer, AuthRequest(hello));
+        self.open.insert(Exchange::Out(Proto::Auth, id), peer);
         self.out_auth.insert(id, peer);
     }
 
@@ -1132,15 +1420,41 @@ impl State {
 
     fn on_swarm_event(&mut self, ev: SwarmEvent<BehaviourEvent>) {
         match ev {
-            SwarmEvent::NewListenAddr { address, .. } => {
+            SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } => {
                 tracing::info!(%address, "listening");
                 self.emit(NetEvent::NewListenAddr(address));
+                self.on_reserved(listener_id);
+            }
+            SwarmEvent::ListenerClosed {
+                listener_id,
+                reason,
+                ..
+            } => {
+                if let Some(relay) = self.reach.closed(listener_id, Instant::now()) {
+                    tracing::debug!(%relay, ?reason, "no slot on this relay for now");
+                }
+            }
+            SwarmEvent::Dialing {
+                peer_id: Some(p),
+                connection_id,
+            } => {
+                self.in_flight.insert(connection_id, p);
             }
             SwarmEvent::ConnectionEstablished {
-                peer_id, endpoint, ..
-            } => self.on_connected(peer_id, &endpoint),
+                peer_id,
+                connection_id,
+                endpoint,
+                ..
+            } => {
+                self.in_flight.remove(&connection_id);
+                self.on_connected(peer_id, connection_id, &endpoint);
+            }
             SwarmEvent::ConnectionClosed {
                 peer_id,
+                connection_id,
                 num_established,
                 ..
             } => {
@@ -1148,14 +1462,30 @@ impl State {
                     self.on_disconnected(peer_id);
                 } else if let Some(s) = self.peers.get_mut(&peer_id) {
                     s.conns = num_established as usize;
+                    s.relayed.retain(|c| *c != connection_id);
+                    s.direct.retain(|c| *c != connection_id);
+                    if s.direct.is_empty() {
+                        s.direct_heard = None;
+                    }
+                    if s.relayed.is_empty() && self.reach.waiting(&peer_id) {
+                        self.release(peer_id);
+                    }
                 }
             }
             SwarmEvent::OutgoingConnectionError {
+                connection_id,
                 peer_id: Some(p),
                 error,
-                ..
             } => {
-                if !self.swarm.is_connected(&p)
+                self.in_flight.remove(&connection_id);
+                if self.dialing.get(&p) == Some(&connection_id) {
+                    self.dialing.remove(&p);
+                }
+                // Another dial still in progress may yet connect, so only
+                // the last failure says the peer cannot be reached. Dials of
+                // one peer collide on macOS, where the second one fails.
+                if !self.in_flight.values().any(|q| *q == p)
+                    && !self.swarm.is_connected(&p)
                     && let Some(ws) = self.waiters.remove(&p)
                 {
                     for w in ws {
@@ -1171,11 +1501,17 @@ impl State {
         }
     }
 
-    fn on_connected(&mut self, peer: PeerId, endpoint: &ConnectedPoint) {
-        let addr = match endpoint {
-            ConnectedPoint::Dialer { address, .. } => address.clone(),
-            ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.clone(),
-        };
+    fn on_reserved(&mut self, listener: ListenerId) {
+        if let Some(relay) = self.reach.accepted(listener) {
+            tracing::info!(%relay, "reachable through this relay");
+            self.emit(NetEvent::RelayReserved(relay));
+        }
+    }
+
+    fn on_connected(&mut self, peer: PeerId, id: ConnectionId, endpoint: &ConnectedPoint) {
+        self.dialing.remove(&peer);
+        let addr = endpoint.get_remote_address().clone();
+        let relayed = endpoint.is_relayed();
         if key_from_peer_id(&peer).is_none() {
             // Only Ed25519 identities can be CompuShare peers.
             let _ = self.swarm.disconnect_peer_id(peer);
@@ -1193,13 +1529,30 @@ impl State {
                 AuthState::Public
             },
             auth_sent: false,
+            auth_retries: 0,
             listen_addrs: Vec::new(),
             verified: None,
             accepted_us: false,
+            ready_since: None,
+            relayed: Vec::new(),
+            direct: Vec::new(),
+            direct_heard: None,
+            dialed: None,
+            local: false,
         });
         s.conns += 1;
-        if s.ip_prefix.is_none() || !addr.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
+        if relayed {
+            s.relayed.push(id);
+        } else {
+            // A relayed address would give the relay's network, not the
+            // peer's.
+            s.direct.push(id);
+            self.reach.punched(&peer);
             s.ip_prefix = ip_prefix(&addr).or(s.ip_prefix.take());
+            s.local |= is_loopback(&addr);
+            if endpoint.is_dialer() && !is_relayed(&addr) {
+                s.dialed = Some(addr);
+            }
         }
         let first = s.conns == 1;
         if first {
@@ -1245,10 +1598,14 @@ impl State {
         if blocked {
             if let Some(s) = self.peers.get_mut(&peer) {
                 s.conns = 0;
+                s.relayed.clear();
+                s.direct.clear();
+                s.direct_heard = None;
             }
         } else {
             self.peers.remove(&peer);
         }
+        self.reach.stop_waiting(&peer);
         // Rate buckets are kept (the limiter is bounded): reconnecting must
         // not refill them.
         self.handler.peer_gone(&peer);
@@ -1264,6 +1621,15 @@ impl State {
     }
 
     fn on_behaviour(&mut self, ev: BehaviourEvent) {
+        match &ev {
+            BehaviourEvent::Auth(e) => self.track(Proto::Auth, e),
+            BehaviourEvent::Session(e) => self.track(Proto::Session, e),
+            BehaviourEvent::Forward(e) => self.track(Proto::Forward, e),
+            BehaviourEvent::Relay(e) => self.track(Proto::Relay, e),
+            BehaviourEvent::Chunk(e) => self.track(Proto::Chunk, e),
+            BehaviourEvent::Announce(e) => self.track(Proto::Announce, e),
+            _ => {}
+        }
         match ev {
             BehaviourEvent::Auth(e) => self.on_auth(e),
             BehaviourEvent::Session(e) => self.on_session(e),
@@ -1272,8 +1638,21 @@ impl State {
             BehaviourEvent::Chunk(e) => self.on_chunk(e),
             BehaviourEvent::Announce(e) => self.on_announce(e),
             BehaviourEvent::Kad(e) => self.on_kad(e),
-            BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
-                let addrs: Vec<Multiaddr> = info.listen_addrs.into_iter().take(16).collect();
+            BehaviourEvent::Identify(identify::Event::Received {
+                connection_id,
+                peer_id,
+                info,
+            }) => {
+                self.heard_on(peer_id, connection_id);
+                // Another machine's loopback address is our own machine:
+                // keep them only for a peer we reach that way.
+                let local = self.peers.get(&peer_id).is_some_and(|s| s.local);
+                let addrs: Vec<Multiaddr> = info
+                    .listen_addrs
+                    .into_iter()
+                    .filter(|a| local || !is_loopback(a))
+                    .take(16)
+                    .collect();
                 for a in &addrs {
                     self.swarm.add_peer_address(peer_id, a.clone());
                 }
@@ -1287,10 +1666,29 @@ impl State {
                     }
                 }
             }
+            BehaviourEvent::Ping(ping::Event {
+                peer,
+                connection,
+                result: Ok(_),
+            }) => self.heard_on(peer, connection),
             BehaviourEvent::Autonat(libp2p::autonat::Event::StatusChanged { old, new }) => {
                 tracing::info!(?old, ?new, "NAT status changed");
+                self.reach
+                    .set_nat_public(matches!(&new, NatStatus::Public(a) if !is_relayed(a)));
             }
-            BehaviourEvent::Dcutr(e) => tracing::debug!(?e, "dcutr"),
+            BehaviourEvent::Dcutr(dcutr::Event {
+                remote_peer_id,
+                result,
+            }) => match result {
+                Ok(_) => tracing::info!(peer = %remote_peer_id, "direct connection established"),
+                Err(e) => {
+                    tracing::info!(peer = %remote_peer_id, error = %e, "using the relay");
+                    self.reach.punch_failed(remote_peer_id, Instant::now());
+                    if self.reach.waiting(&remote_peer_id) {
+                        self.release(remote_peer_id);
+                    }
+                }
+            },
             BehaviourEvent::RelayClient(e) => tracing::debug!(?e, "relay client"),
             _ => {}
         }
@@ -1378,9 +1776,25 @@ impl State {
             } => {
                 self.out_auth.remove(&request_id);
                 tracing::debug!(%peer, %error, "auth request failed");
+                let lost = matches!(
+                    error,
+                    rr::OutboundFailure::ConnectionClosed | rr::OutboundFailure::Io(_)
+                );
+                let mut again = false;
                 if let Some(s) = self.peers.get_mut(&peer) {
                     // Allow one more attempt on the next connection.
                     s.auth_sent = false;
+                    // Two dials can leave two connections, one of which
+                    // closes at once. If another is still up there may be no
+                    // "next connection": ask again on the one that is.
+                    again =
+                        lost && s.conns > 0 && !s.accepted_us && s.auth_retries < MAX_AUTH_RETRIES;
+                    if again {
+                        s.auth_retries += 1;
+                    }
+                }
+                if again {
+                    self.send_auth(peer);
                 }
             }
             rr::Event::InboundFailure { peer, error, .. } => {
@@ -1757,12 +2171,30 @@ impl State {
                 }
                 _ => {}
             },
+            // Announcements made before the DHT knew a bootstrap peer went
+            // nowhere; make them again now that it does.
+            kad::Event::RoutingUpdated {
+                peer,
+                is_new_peer: true,
+                ..
+            } if self.reach.is_seed(&peer) => {
+                for k in self.provided.iter().cloned().collect::<Vec<_>>() {
+                    if let Err(e) = self.swarm.behaviour_mut().kad.start_providing(k) {
+                        tracing::debug!(error = %e, "cannot announce in the DHT");
+                    }
+                }
+            }
             kad::Event::InboundRequest {
                 request: kad::InboundRequest::AddProvider { record: Some(rec) },
             } => {
-                let ok = !self.is_private() || self.peer_ready(&rec.provider);
-                if ok && let Err(e) = self.swarm.behaviour_mut().kad.store_mut().add_provider(rec) {
+                let peer = rec.provider;
+                if self.is_private() && !self.peer_ready(&peer) {
+                    tracing::debug!(%peer, "DHT announcement from a peer not ready yet; ignored");
+                } else if let Err(e) = self.swarm.behaviour_mut().kad.store_mut().add_provider(rec)
+                {
                     tracing::debug!(error = %e, "provider record not stored");
+                } else {
+                    tracing::debug!(%peer, "DHT announcement stored");
                 }
             }
             _ => {}

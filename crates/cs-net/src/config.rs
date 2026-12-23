@@ -123,6 +123,14 @@ pub struct NetTimeouts {
     pub idle_connection: Duration,
     /// Dial attempts.
     pub dial: Duration,
+    /// How long requests wait for hole punching to replace a relayed
+    /// connection with a direct one, before using the relayed one.
+    pub punch: Duration,
+    /// How often dropped bootstrap and relay peers are redialed.
+    pub redial: Duration,
+    /// First wait before asking a relay again after it refused or dropped a
+    /// reservation (doubles up to ten minutes).
+    pub relay_retry: Duration,
 }
 
 impl Default for NetTimeouts {
@@ -137,6 +145,9 @@ impl Default for NetTimeouts {
             kad_query: Duration::from_secs(15),
             idle_connection: Duration::from_secs(120),
             dial: Duration::from_secs(20),
+            punch: Duration::from_secs(3),
+            redial: Duration::from_secs(30),
+            relay_retry: Duration::from_secs(15),
         }
     }
 }
@@ -148,14 +159,22 @@ pub struct NetConfig {
     pub listen: Vec<Multiaddr>,
     /// Peers to dial at start (with `/p2p/<peer id>`).
     pub bootstrap: Vec<Multiaddr>,
-    /// Relays to reserve a circuit on (with `/p2p/<peer id>`), for nodes
-    /// behind NAT.
+    /// Relays to reserve a circuit on (with `/p2p/<peer id>`). A
+    /// reservation on these is kept whether or not this node is reachable.
     pub relays: Vec<Multiaddr>,
+    /// When this node has no public address, also reserve a circuit on a
+    /// bootstrap peer or another reachable peer that relays, so others can
+    /// reach it.
+    pub auto_relay: bool,
+    /// Public addresses of this node (for a port forward or a server), so
+    /// it need not wait for AutoNAT to find them.
+    pub external_addresses: Vec<Multiaddr>,
     /// Public network or private swarm.
     pub mode: SwarmMode,
     /// Use QUIC in addition to TCP (ignored with a pnet key).
     pub enable_quic: bool,
-    /// Act as a relay for others.
+    /// Act as a relay for others. It only takes effect once this node has
+    /// a public address. In a private swarm only members can use it.
     pub relay_server: bool,
     /// Force Kademlia server mode. `None` lets the node switch to server
     /// mode once AutoNAT confirms a public address. Private swarms default
@@ -183,17 +202,20 @@ impl NetConfig {
         .into_iter()
         .filter_map(Result::ok)
         .collect();
-        let kad_server = match mode {
-            SwarmMode::Private(_) => Some(true),
-            SwarmMode::Public => None,
-        };
+        // Members of a private swarm help each other: they serve the DHT and
+        // relay for those behind NAT. On the public network both are opt-in
+        // or decided by reachability.
+        let private = matches!(mode, SwarmMode::Private(_));
+        let kad_server = private.then_some(true);
         Self {
             listen,
             bootstrap: Vec::new(),
             relays: Vec::new(),
+            auto_relay: true,
+            external_addresses: Vec::new(),
             mode,
             enable_quic: true,
-            relay_server: false,
+            relay_server: private,
             kad_server,
             limits: NetLimits::default(),
             timeouts: NetTimeouts::default(),
@@ -203,12 +225,13 @@ impl NetConfig {
     }
 
     /// Defaults for tests on one machine: loopback TCP only, forced
-    /// Kademlia server mode.
+    /// Kademlia server mode, no relaying.
     pub fn localhost(mode: SwarmMode) -> Self {
         let mut c = Self::new(mode);
         c.listen = "/ip4/127.0.0.1/tcp/0".parse().into_iter().collect();
         c.enable_quic = false;
         c.kad_server = Some(true);
+        c.relay_server = false;
         c
     }
 

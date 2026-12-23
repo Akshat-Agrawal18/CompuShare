@@ -9,6 +9,16 @@ break compatibility.
 
 ### Added
 
+- **Machines behind home routers can reach each other.** A node without a
+  public address takes a slot on a reachable peer (`[net] auto_relay`, on
+  by default), the two ends try hole punching, and traffic stays on the
+  relay only when that fails. New command `compushare relay` for the one
+  machine with a public address, and `--external-address` /
+  `[net] external_addresses` to declare it. `provide` says whether other
+  networks can reach it. See
+  [NAT and relays](docs/operations.md#nat-and-relays).
+- `tools/nat_testbed.sh` runs the real binaries behind simulated home
+  routers (Linux network namespaces).
 - **Routes over overlapping layer ranges.** A session may cover any
   contiguous part of the range a provider serves, so providers whose
   ranges overlap or do not line up still form a route. Failover and audits
@@ -33,6 +43,10 @@ break compatibility.
 
 ### Changed
 
+- In a private swarm, a node with a public address relays for members
+  behind NAT unless `[net] relay_server = false`. Configuration files
+  written by earlier source builds contain that line; delete it to get the
+  new behaviour.
 - **Providers learn their neighbours on a route** when direct forwarding is
   on: the peer before and the peer after them. The public-network warning
   says so.
@@ -45,6 +59,14 @@ break compatibility.
 - Placement picks the least-covered window anywhere in the model.
 
 See [decision 0004](docs/decisions/0004-capacity-and-transfer.md).
+
+### Fixed
+
+- Two peers that dialled each other over TCP and QUIC at once could be left
+  with the membership handshake done on one side only, until they
+  reconnected. In chains of several providers this silently switched direct
+  forwarding off and made generation several times slower.
+- A bootstrap peer that started after the others was not found.
 
 ## [0.2.0] - unreleased
 

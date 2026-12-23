@@ -2,8 +2,12 @@
 //!
 //! One libp2p swarm per node: QUIC with a TCP fallback (TCP only when a pnet
 //! pre-shared key is configured, because pnet cannot wrap QUIC), Noise,
-//! Yamux, identify, ping, Kademlia, relay client with DCUtR hole punching,
+//! Yamux, identify, ping, Kademlia, circuit relay with DCUtR hole punching,
 //! AutoNAT and connection limits.
+//!
+//! Nodes behind NAT reserve a slot on a relay (a bootstrap peer or another
+//! reachable member), are dialed there, and hole punch a direct connection;
+//! when punching fails the traffic stays on the relay.
 //!
 //! CompuShare protocols run over `request_response` with [`codec::FramedCodec`],
 //! which applies the `cs-proto` frame limits before allocating:
@@ -27,9 +31,11 @@ pub mod auth;
 mod behaviour;
 pub mod codec;
 pub mod config;
+mod direct;
 mod gate;
 pub mod keys;
 pub mod ratelimit;
+mod reach;
 pub mod records;
 mod service;
 
@@ -38,7 +44,9 @@ pub use config::{NetConfig, NetLimits, NetTimeouts, PrivateSwarm, RateLimits, Sw
 pub use keys::{key_from_peer_id, libp2p_keypair, peer_id_from_key};
 pub use libp2p::{Multiaddr, PeerId};
 pub use records::{RecordBook, RecordInfo, ip_prefix, manifest_key, public_swarm_id, range_key};
-pub use service::{InboundHandler, NetEvent, NetHandle, Network, NoHandler, PeerInfo};
+pub use service::{
+    InboundHandler, NetEvent, NetHandle, Network, NoHandler, PeerInfo, PeerPaths, Reachability,
+};
 
 /// Networking errors.
 #[derive(Debug, thiserror::Error)]
