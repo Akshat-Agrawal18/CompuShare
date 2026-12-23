@@ -85,7 +85,9 @@ impl StopMatcher {
         // Keep the longest suffix that is a proper prefix of some stop.
         let mut hold = 0;
         for s in &self.stops {
-            for (i, _) in s.char_indices().skip(1) {
+            // A longer prefix than the buffer cannot be its suffix.
+            let fits = |(i, _): &(usize, char)| *i <= self.buf.len();
+            for (i, _) in s.char_indices().skip(1).take_while(fits) {
                 if self.buf.ends_with(&s[..i]) {
                     hold = hold.max(i);
                 }

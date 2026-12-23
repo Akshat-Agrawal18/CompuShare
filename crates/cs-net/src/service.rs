@@ -880,7 +880,7 @@ impl State {
             // The grace period is over: both handshake directions have had
             // time to deliver their verdicts. Block (which also closes every
             // connection) until `blocked_until` expires.
-            self.block_now(p);
+            self.swarm.behaviour_mut().blocked.block_peer(p);
             let _ = self.swarm.disconnect_peer_id(p);
         }
         let expired: Vec<PeerId> = self
@@ -1026,10 +1026,6 @@ impl State {
         self.emit(NetEvent::PeerRejected { peer, reason });
         // The block closes connections; done after replying to any pending
         // auth request (the tick drops rejected peers after a second).
-    }
-
-    fn block_now(&mut self, peer: PeerId) {
-        self.swarm.behaviour_mut().blocked.block_peer(peer);
     }
 
     fn verify_hello(

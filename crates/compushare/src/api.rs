@@ -424,7 +424,14 @@ fn start(
         let (gtx, mut grx) = mpsc::channel::<GenEvent>(64);
         let fwd_tx = out_tx.clone();
         let forward = async move {
-            while let Some(GenEvent::Text(t)) = grx.recv().await {
+            // Returning drops `grx`, which tells the pipeline to stop: also
+            // when the client leaves while there is no text to send.
+            loop {
+                let text = tokio::select! {
+                    _ = fwd_tx.closed() => break,
+                    e = grx.recv() => e,
+                };
+                let Some(GenEvent::Text(t)) = text else { break };
                 if fwd_tx.send(Out::Text(t)).await.is_err() {
                     break;
                 }

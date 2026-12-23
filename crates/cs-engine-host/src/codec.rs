@@ -526,10 +526,6 @@ fn get_ids(r: &mut Reader<'_>) -> Result<Vec<i32>, WireError> {
     (0..n).map(|_| r.i32()).collect()
 }
 
-fn get_flag(r: &mut Reader<'_>, field: &'static str) -> Result<bool, WireError> {
-    r.bool(field)
-}
-
 fn pad(r: &mut Reader<'_>, n: usize) -> Result<(), WireError> {
     for _ in 0..n {
         r.zero_u8("pad")?;
@@ -681,8 +677,8 @@ impl Request {
                 })
             }
             MsgType::Tokenize => {
-                let add_bos = get_flag(&mut r, "add_bos")?;
-                let parse_special = get_flag(&mut r, "parse_special")?;
+                let add_bos = r.bool("add_bos")?;
+                let parse_special = r.bool("parse_special")?;
                 pad(&mut r, 2)?;
                 Request::Tokenize {
                     add_bos,
@@ -708,7 +704,7 @@ impl Request {
                 tensor: get_tensor(&mut r)?,
             },
             MsgType::Logits => {
-                let only_last = get_flag(&mut r, "only_last")?;
+                let only_last = r.bool("only_last")?;
                 pad(&mut r, 3)?;
                 Request::Logits {
                     only_last,

@@ -710,7 +710,10 @@ impl Engine {
         let r = self.call(Request::Shutdown).await;
         self.stdin = None;
         let Some(mut child) = self.child.take() else {
-            return Err(EngineError::Dead("no process".into()));
+            // A failed SHUTDOWN already reaped the engine: report why.
+            return Err(r
+                .err()
+                .unwrap_or_else(|| EngineError::Dead("no process".into())));
         };
         let waited = tokio::time::timeout(self.cfg.shutdown_timeout, child.wait()).await;
         let status = match waited {

@@ -207,7 +207,16 @@ impl ProviderService {
     ) -> RelayResponse {
         // What can be checked now fails now, not after a wait. Only the
         // owner may make its session wait for anything.
-        if let Err(e) = self.check_relayed(peer, session_id, step).await {
+        // An upstream input's width is checked when the step runs.
+        let (rows, n_embd) = match &input {
+            RelayInput::Tensor(t) => (t.n_tokens(), t.n_embd()),
+            RelayInput::Upstream { n_tokens, .. } => (*n_tokens, self.engine.shape().n_embd),
+        };
+        let checked = match self.check_size(rows, n_embd) {
+            Ok(()) => self.check_relayed(peer, session_id, step).await,
+            e => e,
+        };
+        if let Err(e) = checked {
             inc(&self.metrics.forwards_rejected);
             return RelayResponse::Error(e);
         }
