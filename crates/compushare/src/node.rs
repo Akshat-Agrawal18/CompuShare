@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 use cs_engine_host::{Engine, EngineConfig, LoadMode, LoadParams, ModelInfo};
 use cs_models::{Manifest, ModelStore, TensorSelection};
 use cs_net::{
-    InboundHandler, Multiaddr, NetConfig, NetEvent, NetHandle, Network, RecordInfo, SwarmMode,
+    InboundHandler, Multiaddr, NetConfig, NetEvent, NetHandle, Network, NoHandler, RecordInfo,
+    SwarmMode,
 };
 use cs_node::chat::ChatTemplate;
 use cs_node::chunks::ChunkServer;
@@ -21,7 +22,7 @@ use cs_node::speculative::DraftModel;
 use cs_node::stats::LocalStats;
 use cs_proto::{LayerRange, ManifestId};
 
-use crate::config::{Config, Paths};
+use crate::config::{Config, NetSection, Paths};
 use crate::{capacity, models, swarm};
 
 /// How often a provider re-signs and republishes its record.
@@ -38,6 +39,10 @@ pub struct NetOpts {
     pub listen: Vec<String>,
     /// Extra bootstrap addresses.
     pub bootstrap: Vec<String>,
+    /// Public addresses of this node (override the config).
+    pub external: Vec<String>,
+    /// Relay for others whatever the config says.
+    pub relay: bool,
 }
 
 /// A running network plus what it was started with.
@@ -97,7 +102,14 @@ pub async fn start_network(
     boot.dedup();
     nc.bootstrap = parse_addrs(&boot, "bootstrap")?;
     nc.relays = parse_addrs(&cfg.net.relays, "relay")?;
-    nc.relay_server = cfg.net.relay_server;
+    nc.auto_relay = cfg.net.auto_relay;
+    nc.relay_server = opts.relay || cfg.net.relay_server.unwrap_or(private);
+    let external = if !opts.external.is_empty() {
+        &opts.external
+    } else {
+        &cfg.net.external_addresses
+    };
+    nc.external_addresses = parse_addrs(external, "external")?;
     // Private swarms are small and every member is authenticated, so all
     // members act as DHT servers.
     nc.kad_server = if private {
@@ -437,7 +449,9 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
         println!("  listening on {a}/p2p/{}", net.local_peer_id());
     }
     println!("Press Ctrl-C to stop.");
+    let report = tokio::spawn(report_reachability(net.clone()));
     shutdown_signal().await;
+    report.abort();
     println!("Stopping: finishing open requests...");
     svc.shutdown(Duration::from_secs(10)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), announcer).await;
@@ -446,6 +460,89 @@ pub async fn provide(paths: &Paths, mut cfg: Config, opts: ProvideOpts) -> Resul
         "Served {} forward steps, {} tokens, {} sessions.",
         s.forwards_ok, s.tokens_processed, s.sessions_opened
     );
+    net.shutdown().await;
+    Ok(())
+}
+
+/// How long to wait before telling the user that other networks cannot
+/// reach this machine.
+const REACHABILITY_WAIT: Duration = Duration::from_secs(20);
+
+/// Say once how other machines can reach this one.
+async fn report_reachability(net: NetHandle) {
+    let deadline = tokio::time::Instant::now() + REACHABILITY_WAIT;
+    loop {
+        let Ok(r) = net.reachability().await else {
+            return;
+        };
+        if let Some(relay) = r.relays.first() {
+            println!(
+                "Reachable from other networks through relay {relay} (directly when both \
+                 routers allow it)."
+            );
+            return;
+        }
+        if r.public {
+            println!("Reachable from other networks directly.");
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            println!(
+                "Only machines on your local network can reach this one so far. To be reached \
+                 from other networks it needs a bootstrap peer with a public address that runs \
+                 `compushare relay`."
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// The port `relay` listens on unless told otherwise, so that its address
+/// can go into invites.
+pub const RELAY_PORT: u16 = 4001;
+
+/// `relay`: help the others find and reach each other, without serving a
+/// model.
+pub async fn relay(paths: &Paths, mut cfg: Config, mut opts: NetOpts) -> Result<()> {
+    opts.relay = true;
+    if opts.listen.is_empty() && cfg.net.listen == NetSection::default().listen {
+        opts.listen = [
+            format!("/ip4/0.0.0.0/udp/{RELAY_PORT}/quic-v1"),
+            format!("/ip4/0.0.0.0/tcp/{RELAY_PORT}"),
+            format!("/ip6/::/udp/{RELAY_PORT}/quic-v1"),
+            format!("/ip6/::/tcp/{RELAY_PORT}"),
+        ]
+        .into();
+    }
+    let rt = start_network(paths, &mut cfg, &opts, Arc::new(NoHandler)).await?;
+    let net = rt.net;
+    let me = net.local_peer_id();
+    println!("Relay ready. Peer id {me}.");
+    let external = if opts.external.is_empty() {
+        &cfg.net.external_addresses
+    } else {
+        &opts.external
+    };
+    if external.is_empty() {
+        for a in net.listen_addrs().await.unwrap_or_default() {
+            println!("  listening on {a}/p2p/{me}");
+        }
+        println!(
+            "Give others this machine's PUBLIC address as --bootstrap, e.g. \
+             /ip4/<public ip>/tcp/{RELAY_PORT}/p2p/{me}"
+        );
+        println!(
+            "Pass --external-address /ip4/<public ip>/tcp/{RELAY_PORT} to start relaying at once \
+             instead of after the network has confirmed the address."
+        );
+    } else {
+        for a in external {
+            println!("  bootstrap address: {a}/p2p/{me}");
+        }
+    }
+    println!("Press Ctrl-C to stop.");
+    shutdown_signal().await;
     net.shutdown().await;
     Ok(())
 }

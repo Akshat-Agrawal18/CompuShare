@@ -4,12 +4,6 @@ A provider serves a contiguous range of a model's layers to the members of
 its swarm. This page covers what a provider needs, how it connects, where
 to look when something goes wrong, and how to upgrade or remove it.
 
-> **CLI status.** The `compushare` command line is still being written for
-> v0.2.0. Commands on this page follow the planned interface and are marked
-> *(unconfirmed)*. Check `compushare --help` on your build before you rely
-> on them. Everything else here describes code that exists in the
-> repository.
-
 ## Before you start
 
 - You need a membership certificate with the **provider** or **admin**
@@ -101,9 +95,17 @@ By default a node listens on all interfaces, IPv4 and IPv6, on random ports:
 | QUIC (UDP) | `/ip4/0.0.0.0/udp/0/quic-v1`, `/ip6/::/udp/0/quic-v1` |
 | TCP | `/ip4/0.0.0.0/tcp/0`, `/ip6/::/tcp/0` |
 
-A provider that others must reach directly should listen on a fixed port
-and allow it through its firewall, for both UDP (QUIC) and TCP. How to set
-the listen address in the CLI is *(unconfirmed)*.
+Members behind home routers need no fixed port (see
+[NAT and relays](#nat-and-relays)). A machine that others dial by address,
+such as the bootstrap peer of a LAN swarm, should listen on a fixed port and
+allow it through its firewall, for both UDP (QUIC) and TCP:
+
+```sh
+compushare provide --model <name> \
+  --listen /ip4/0.0.0.0/udp/4001/quic-v1 --listen /ip4/0.0.0.0/tcp/4001
+```
+
+The same list can be set in `[net] listen` in `config.toml`.
 
 If your swarm uses a pre-shared key (pnet), QUIC is turned off, because pnet
 only wraps stream transports. Only the TCP port matters then.
@@ -116,6 +118,7 @@ All CompuShare protocols run inside these connections:
 | `/compushare/2/announce` | Signed provider records |
 | `/compushare/2/session` | Open and close sessions |
 | `/compushare/2/forward` | Hidden states in and out |
+| `/compushare/2/relay` | Hidden states handed from one provider to the next |
 | `/compushare/2/chunk` | Model data between peers |
 
 libp2p's identify, ping, Kademlia, AutoNAT, relay and DCUtR protocols run
@@ -135,42 +138,92 @@ audit_rate = 0.05   # fraction of steps recomputed on a second provider
 
 ## NAT and relays
 
-Most home connections are behind NAT. CompuShare uses three libp2p
-mechanisms, all built in:
+Most home connections are behind NAT: machines can call out, but nothing can
+call in. CompuShare handles this without router settings, as long as the
+swarm has **one machine with a public address** that the others can reach.
 
-1. **AutoNAT** asks other peers whether your addresses are reachable. In the
-   public network a node switches its Kademlia DHT to server mode only once a
-   public address is confirmed. Private swarms use server mode from the
-   start, because members are trusted and often on one LAN.
-2. **Relays.** A node behind NAT can reserve a circuit on a relay peer and
-   be reached through it. Any node can act as a relay for others if it is
-   configured to. Relayed traffic is still end-to-end Noise encrypted; the
-   relay sees only who connects to whom and how much.
-3. **DCUtR hole punching** upgrades a relayed connection to a direct one
-   when both sides' NATs allow it.
+### The one public machine
 
-For a reliable private swarm, give it at least one member with a public
-address (or a forwarded port) that the others use as bootstrap peer and,
-if needed, relay. Bootstrap addresses come with each invite. How to
-configure relays and relay serving in the CLI is *(unconfirmed)*.
+Any small server with a public IP address will do, or a home machine with a
+forwarded port. It needs no model and little memory:
 
-Relayed hops add latency to every token. A provider that is only reachable
-through a relay will be slower, and consumers' route planning will notice.
+```sh
+compushare relay --external-address /ip4/<public ip>/udp/4001/quic-v1 \
+  --external-address /ip4/<public ip>/tcp/4001
+```
+
+It listens on port 4001 (UDP and TCP) unless you pass `--listen`; open that
+port in its firewall. It prints its peer id. Members find it through the
+bootstrap address in their invite, so create the swarm with it:
+
+```sh
+compushare swarm create --name lab \
+  --bootstrap /ip4/<public ip>/tcp/4001/p2p/<its peer id>
+```
+
+In a private swarm the relay must itself be a member (`compushare swarm
+invite`, then `compushare swarm join` on the server). Joining it that way
+keeps the swarm's authority key off the public server.
+
+Without `--external-address` the node waits until other members have
+confirmed its address (AutoNAT) before it relays.
+
+### What the other members do
+
+Nothing needs configuring. A node without a public address takes a slot on up
+to two reachable peers (`[net] auto_relay`, on by default) and others dial it
+through them. `compushare provide` says which case applies:
+
+| Message | Meaning |
+| --- | --- |
+| `Reachable from other networks through relay …` | Behind NAT, and reachable. |
+| `Reachable from other networks directly.` | It has a public address. |
+| `Only machines on your local network can reach this one so far.` | No reachable relay. Check the public machine and the bootstrap address. |
+
+When two members meet through a relay, both try **hole punching** (DCUtR) to
+get a direct connection, and requests wait up to 3 s for it. If it works,
+the relayed connection is closed and hidden states go straight between the
+homes. If it does not (some routers pick a new port for every destination,
+and many mobile and carrier-grade NATs do), everything keeps going through
+the relay. It works, but each token also takes the trip to the relay and
+back, and the relay's bandwidth carries it: put the relay close to your
+members.
+
+Relayed traffic stays end-to-end Noise encrypted. The relay sees who connects
+to whom, when, and how much.
+
+### Who relays for whom
+
+`[net] relay_server` decides whether a node with a public address relays for
+others. Unset, it does in a private swarm (members only; strangers are
+refused) and does not on the public network. `compushare relay` always does.
+
+| Limit per relay | Private swarm | Public network |
+| --- | --- | --- |
+| Relayed connections | 512 (64 per peer) | 64 (8 per peer) |
+| Life of one connection | 24 hours | 1 hour |
+| Bytes per connection | unlimited | 512 MiB |
+
+So a member with a public address also spends bandwidth relaying for members
+behind NAT. Set `relay_server = false` to stop that. Configuration files
+written by earlier source builds contain `relay_server = false`; delete the
+line to get the new behaviour.
+
+`[net] relays` lists relays to keep a slot on even when a node has a public
+address of its own.
 
 ## Running
 
-*(unconfirmed)* The planned command is:
-
 ```sh
-compushare provide <model>
+compushare provide --model <name>
 ```
 
 A provider picks the layer range that the swarm covers least, among ranges
 that join cleanly onto ranges others already serve, downloads and verifies
 those tensors, starts `cs-engine --sandbox`, and announces signed records.
 Records are valid for 10 minutes by default and never more than an hour,
-so a provider that stops disappears from routes soon after. Re-announcing
-while it runs is the CLI's job *(unconfirmed)*.
+so a provider that stops disappears from routes soon after. A running
+provider re-announces itself.
 
 Run it under a service manager so it restarts after a crash or reboot, as
 your normal user, not root. A minimal systemd user unit:
@@ -182,7 +235,7 @@ Description=CompuShare provider
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/compushare provide <model>
+ExecStart=%h/.local/bin/compushare provide --model <name>
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes
@@ -199,9 +252,9 @@ loginctl enable-linger "$USER"   # keep it running when you log out
 
 ## Logs and health
 
-- The node logs with `tracing`. The `RUST_LOG` environment variable is the
-  usual way to set the level (for example `RUST_LOG=info,cs_net=debug`);
-  the exact variable and defaults depend on the CLI *(unconfirmed)*.
+- The node logs to stderr. `RUST_LOG` sets the level (for example
+  `RUST_LOG=info,cs_net=debug`); the default is `info` for `provide`,
+  `serve` and `relay`, and `warn` otherwise.
 - `cs-engine` writes only log lines to its stderr, which the node forwards
   into its own log. On start after loading, a sandboxed engine logs
   `sandbox active:` followed by what was applied, for example
@@ -209,8 +262,8 @@ loginctl enable-linger "$USER"   # keep it running when you log out
   `Landlock unavailable`, your kernel lacks Landlock (Linux 5.13+) and the
   engine runs with seccomp only.
 - Under systemd: `journalctl --user -u compushare-provider -f`.
-- `compushare status` *(unconfirmed)* is planned to show peers, sessions and
-  served ranges.
+- `compushare status` shows the node's keys, swarm membership, bootstrap
+  addresses and installed models.
 
 Things worth watching:
 
@@ -290,9 +343,9 @@ upgrades.
 2. Remove the binaries: `rm ~/.local/bin/compushare ~/.local/bin/cs-engine`
    (on Windows, delete `%LOCALAPPDATA%\Programs\CompuShare` and remove it
    from your PATH).
-3. Remove the data directory if you no longer need it. It holds your node
-   key, membership certificate, keyring, local peer stats and the model
-   store. Its location is chosen by the CLI *(unconfirmed)*.
+3. Remove the config and data directories if you no longer need them. They
+   hold your node key, membership certificate, keyring, local peer stats and
+   the model store. `compushare status` prints both paths.
 
 **If you are a swarm admin, back up the authority key first.** Without it
 nobody can invite members or revoke them, and the swarm has to be recreated.

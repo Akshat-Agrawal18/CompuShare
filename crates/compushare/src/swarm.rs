@@ -220,6 +220,12 @@ pub fn invite(
     if boot.is_empty() {
         boot = mine.bootstrap.clone();
     }
+    if boot.is_empty() {
+        eprintln!(
+            "Note: this invite names no bootstrap peer, so the member will not find the swarm \
+             unless they pass --bootstrap. Add --bootstrap <address of a node that is online>."
+        );
+    }
     let inv = InviteToken::new(
         st.name.clone(),
         *auth.anchor().authority(),

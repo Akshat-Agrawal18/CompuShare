@@ -112,6 +112,17 @@ jobs:
           CS_ENGINE_BIN: ${{ github.workspace }}/engine/build/cs-engine
           CS_TEST_MODEL: ${{ github.workspace }}/build/models/tiny-q8_0.gguf
         run: cargo test -p compushare --test real_engine --locked -- --ignored --nocapture --test-threads 1
+      # The same binaries on three machines that each sit behind their own
+      # NAT, in network namespaces: once where hole punching works and once
+      # where everything has to stay on the relay.
+      - name: Behind simulated home routers
+        env:
+          CS_BIN: ${{ github.workspace }}/target/debug/compushare
+          CS_MODEL: ${{ github.workspace }}/build/models/tiny-f32.gguf
+        run: |
+          cargo build -p compushare --locked
+          sudo --preserve-env=CS_BIN,CS_MODEL tools/nat_testbed.sh --nat cone
+          sudo --preserve-env=CS_BIN,CS_MODEL tools/nat_testbed.sh --nat symmetric
 
   engine-sanitizers:
     runs-on: ubuntu-24.04

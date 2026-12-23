@@ -30,9 +30,9 @@ end to end and has been removed.
 | `cs-engine` (C++ layer engine, sandbox) | Written and tested on CPU; GPU paths compile but are untested |
 | Wire protocol, identity, swarm membership | Written, fuzzed and property-tested |
 | Model manifests, verified downloads, model store | Written and tested |
-| Networking (libp2p, membership gate, discovery) | Written |
+| Networking (libp2p, membership gate, discovery, relays, hole punching) | Written; home routers tested in simulation, not yet across real ones |
 | Provider service, consumer pipeline, routing, audits | Written |
-| `compushare` CLI and local OpenAI-compatible API | **Being written.** Commands below are the planned interface |
+| `compushare` CLI and local OpenAI-compatible API | Written and tested |
 
 Supported models: the `llama` architecture (Llama 2 and 3, Mistral,
 TinyLlama and similar) and `qwen2`. Mixture-of-experts models are not
@@ -73,12 +73,9 @@ later); on older systems, build from source.
 
 ## Quick start: a private swarm with two providers and one consumer
 
-> The CLI is still being written. These commands are the planned interface
-> and are not yet confirmed against the code. Run `compushare --help` on
-> your build to check.
-
-Three machines: **alice** runs the swarm and a provider, **bob** runs a
-second provider, **carol** chats.
+Three machines on one local network: **alice** runs the swarm and a provider,
+**bob** runs a second provider, **carol** chats. For machines in different
+homes, see [across the internet](#across-the-internet).
 
 1. Everyone creates a node identity:
 
@@ -86,23 +83,26 @@ second provider, **carol** chats.
    compushare init
    ```
 
-2. Alice creates the swarm. Her machine holds the swarm authority key, which
-   signs every membership. Back it up and keep it private.
+2. Alice creates the swarm, with the address the others can reach her at
+   (her IP on the local network and her peer id from `compushare status`).
+   Her machine holds the swarm authority key, which signs every membership.
+   Back it up and keep it private.
 
    ```sh
-   compushare swarm create --name lab
+   compushare swarm create --name lab \
+     --bootstrap /ip4/<alice's ip>/tcp/4001/p2p/<alice's peer id>
    ```
 
-3. Bob and Carol send Alice their node public keys (shown by
-   `compushare status`). Alice issues invites with the right roles:
+3. Bob and Carol send Alice their node keys (shown by `compushare status`).
+   Alice issues invites with the right roles:
 
    ```sh
-   compushare swarm invite --role provider <bob's key>
-   compushare swarm invite --role consumer <carol's key>
+   compushare swarm invite --key <bob's key> --role provider
+   compushare swarm invite --key <carol's key> --role consumer
    ```
 
-   An invite token may contain the swarm's pre-shared key. Send it over a
-   private channel.
+   An invite may contain the swarm's pre-shared key. Send it over a private
+   channel.
 
 4. Bob and Carol join:
 
@@ -110,40 +110,58 @@ second provider, **carol** chats.
    compushare swarm join csinv1.…
    ```
 
-5. Everyone trusts the same model publisher and adds the model's signed
-   manifest:
+5. Alice adds a model (a `llama` or `qwen2` GGUF file) and signs a manifest
+   for it:
 
    ```sh
-   compushare models add <manifest file or URL>
-   compushare models verify <model>
+   compushare models add --name mymodel model.gguf
+   compushare models sign --name mymodel -o mymodel.csm model.gguf
+   ```
+
+   The second command prints her publisher key. Bob and Carol trust that key
+   and add the manifest file; the model data they need is fetched from the
+   swarm.
+
+   ```sh
+   compushare models trust alice <alice's publisher key>
+   compushare models add mymodel.csm
    ```
 
    A manifest pins every tensor of one GGUF file by BLAKE3 hash. Only
-   manifests signed by a publisher in your keyring are accepted. To publish
-   your own, `compushare models sign` creates one from a local GGUF.
+   manifests signed by a publisher in your keyring are accepted.
 
-6. Alice and Bob start providing. Each picks the layer range the swarm
-   covers least, downloads only those tensors, verifies them, and starts a
+6. Alice and Bob start providing. Each serves as many layers as fit in its
+   free memory, picking the ones the swarm covers least, and starts a
    sandboxed engine:
 
    ```sh
-   compushare provide <model>
+   compushare provide --model mymodel --listen /ip4/0.0.0.0/tcp/4001   # alice
+   compushare provide --model mymodel                                  # bob
    ```
 
-7. Carol chats, or serves an OpenAI-compatible API on `127.0.0.1` with a
-   bearer token:
+7. Carol chats, or serves an OpenAI-compatible API on `127.0.0.1` with the
+   bearer token in her `api.token` file:
 
    ```sh
-   compushare chat <model>
-   compushare serve <model>
+   compushare chat --model mymodel
+   compushare serve --model mymodel
    ```
 
 8. Check the swarm, and revoke members who leave:
 
    ```sh
    compushare swarm status
-   compushare swarm revoke <key>
+   compushare swarm revoke --key <member's key>
    ```
+
+### Across the internet
+
+Homes behind ordinary routers cannot call each other directly. Run
+`compushare relay` on one machine with a public address (a small server is
+enough), join it to the swarm like any member, and put its address in the
+swarm's `--bootstrap`. The others then find each other through it, connect
+directly where their routers allow it, and go through it where they do not.
+See [NAT and relays](docs/operations.md#nat-and-relays).
 
 Running a provider long term (resources, ports, NAT, logs, upgrades):
 [docs/operations.md](docs/operations.md).
@@ -156,11 +174,12 @@ Running a provider long term (resources, ports, NAT, logs, upgrades):
  output head, sampling ◀──────────────────────────────┘
 ```
 
-For each token, the consumer embeds it, sends the hidden state to
-provider A, sends A's output to provider B, then turns B's output into the
-next token. Every hop is a round trip from the consumer. Providers never
-see token ids or output probabilities, but they do see hidden states, which
-can be turned back into text.
+For each token, the consumer embeds it and sends the hidden state to
+provider A, which hands its output straight to provider B; the consumer
+turns B's output into the next token. Every provider also returns its output
+to the consumer, for audits and failover. Providers never see token ids or
+output probabilities, but they do see hidden states, which can be turned
+back into text.
 
 - The Rust node owns everything that faces the network: rust-libp2p (QUIC
   or TCP, Noise, Kademlia, relays, hole punching), membership checks,
