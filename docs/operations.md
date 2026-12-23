@@ -189,6 +189,10 @@ the relay. It works, but each token also takes the trip to the relay and
 back, and the relay's bandwidth carries it: put the relay close to your
 members.
 
+Hole punching normally runs over QUIC. A swarm with a pre-shared key has only
+TCP, and TCP hole punching has been checked only on Linux, in simulation: on
+Windows and macOS such a swarm may stay on the relay.
+
 Relayed traffic stays end-to-end Noise encrypted. The relay sees who connects
 to whom, when, and how much.
 

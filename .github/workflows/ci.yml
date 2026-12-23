@@ -124,6 +124,8 @@ jobs:
           cargo build -p compushare --locked
           sudo --preserve-env=CS_BIN,CS_MODEL,CS_LOG tools/nat_testbed.sh --nat cone
           sudo --preserve-env=CS_BIN,CS_MODEL,CS_LOG tools/nat_testbed.sh --nat symmetric
+          # A swarm with a pre-shared key has only TCP to punch holes with.
+          sudo --preserve-env=CS_BIN,CS_MODEL,CS_LOG tools/nat_testbed.sh --nat cone --psk
 
   engine-sanitizers:
     runs-on: ubuntu-24.04

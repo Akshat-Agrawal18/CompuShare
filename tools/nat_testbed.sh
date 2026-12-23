@@ -83,8 +83,18 @@ ip netns add "$P-inet"
 in_ns inet ip link add br0 type bridge
 in_ns inet ip link set br0 up
 
+# Every interface gets its own hardware address. Left to udev, veth ends created
+# under the same name can all get the same one, and the routers then steal each
+# other's packets.
+mac=0
+veth() { # name peer
+    mac=$((mac + 2))
+    ip link add "$1" address "$(printf '02:00:00:00:00:%02x' "$mac")" \
+        type veth peer name "$2" address "$(printf '02:00:00:00:00:%02x' $((mac + 1)))"
+}
+
 attach_wan() { # ns address
-    ip link add "v${P}w" type veth peer name "v${P}b"
+    veth "v${P}w" "v${P}b"
     ip link set "v${P}w" netns "$P-$1"
     ip link set "v${P}b" netns "$P-inet"
     in_ns inet ip link set "v${P}b" name "br-$1"
@@ -104,7 +114,7 @@ for h in "${HOMES[@]}"; do
     ip netns add "$P-r$h"
     ip netns add "$P-h$h"
     attach_wan "r$h" "11.0.0.2$n"
-    ip link add "v${P}l" type veth peer name "v${P}h"
+    veth "v${P}l" "v${P}h"
     ip link set "v${P}l" netns "$P-r$h"
     ip link set "v${P}h" netns "$P-h$h"
     in_ns "r$h" ip link set "v${P}l" name lan

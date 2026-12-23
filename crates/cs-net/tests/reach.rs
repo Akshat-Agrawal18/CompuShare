@@ -78,11 +78,26 @@ fn with_peer(a: Multiaddr, n: &NetHandle) -> Multiaddr {
     a.with(libp2p::multiaddr::Protocol::P2p(n.local_peer_id()))
 }
 
+fn quic(port: u16) -> Multiaddr {
+    format!("/ip4/127.0.0.1/udp/{port}/quic-v1")
+        .parse()
+        .unwrap()
+}
+
+fn is_quic(a: &Multiaddr) -> bool {
+    a.iter()
+        .any(|p| matches!(p, libp2p::multiaddr::Protocol::QuicV1))
+}
+
 /// A member that relays for the others, and its bootstrap address.
 async fn relay_node(swarm: &Swarm, seed: u8) -> (NetHandle, Multiaddr) {
+    relay_node_at(swarm, seed, loopback(free_port())).await
+}
+
+async fn relay_node_at(swarm: &Swarm, seed: u8, addr: Multiaddr) -> (NetHandle, Multiaddr) {
     let k = Keypair::from_seed(&[seed; 32]);
     let mut c = swarm.config(&k, Role::Admin);
-    let addr = loopback(free_port());
+    c.enable_quic = is_quic(&addr);
     c.listen = vec![addr.clone()];
     c.relay_server = true;
     // Stands in for a public address: the relay only serves once it has one.
@@ -104,6 +119,10 @@ async fn node(
     let k = Keypair::from_seed(&[seed; 32]);
     let mut c = swarm.config(&k, role);
     c.bootstrap = vec![boot.clone()];
+    if is_quic(boot) {
+        c.enable_quic = true;
+        c.listen = vec![quic(0)];
+    }
     if !listen {
         c.listen.clear();
     }
@@ -189,7 +208,15 @@ async fn nodes_that_cannot_be_dialed_talk_through_a_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_direct_connection_replaces_the_relayed_one() {
     let swarm = Swarm::new();
-    let (relay, boot) = relay_node(&swarm, 2).await;
+    // QUIC, which real nodes punch holes with. Over TCP on loopback this never
+    // got a direct connection on Windows; the NAT testbed covers TCP punching
+    // on Linux.
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (relay, boot) = relay_node_at(&swarm, 2, quic(port)).await;
     let (a, _) = node(&swarm, 3, Role::Provider, &boot, true, Arc::new(Echo)).await;
     eventually("a relay slot", async || {
         !a.reachability().await.unwrap().relays.is_empty()
@@ -254,4 +281,16 @@ async fn a_bootstrap_peer_that_starts_later_is_found() {
     .await;
     a.shutdown().await;
     late.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_still_being_dialed_can_be_waited_for() {
+    let swarm = Swarm::new();
+    let (relay, boot) = relay_node(&swarm, 2).await;
+    // Listening makes the second dial reuse the first one's port, which
+    // Windows and macOS refuse. That must not fail the wait.
+    let (a, _) = node(&swarm, 3, Role::Provider, &boot, true, Arc::new(Echo)).await;
+    a.ready(relay.local_peer_id()).await.unwrap();
+    a.shutdown().await;
+    relay.shutdown().await;
 }
