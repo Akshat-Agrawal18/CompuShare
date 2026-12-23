@@ -556,10 +556,14 @@ impl ProviderService {
         match opened {
             Ok(()) => {
                 let mut s = self.sessions.lock().await;
-                if let Some(x) = s.map.get_mut(&net_id) {
-                    x.in_flight = false;
-                    x.generation = self.engine.generation();
-                }
+                let Some(x) = s.map.get_mut(&net_id) else {
+                    // A crash or shutdown dropped the reservation meanwhile.
+                    drop(s);
+                    let _ = self.engine.close_session(engine_id).await;
+                    return refuse(err(ErrorCode::Internal, "session lost while opening"));
+                };
+                x.in_flight = false;
+                x.generation = self.engine.generation();
                 inc(&self.metrics.sessions_opened);
                 self.metrics
                     .sessions_open
@@ -599,11 +603,8 @@ impl ProviderService {
                 .store(s.map.len() as u64, Ordering::Relaxed);
             x.map(|x| (x.engine_id, x.generation))
         };
-        if let Some((eid, generation)) = engine_id
-            && generation == self.engine.generation()
-            && let Err(e) = self.engine.close_session(eid).await
-        {
-            tracing::debug!(error = %e, "engine close_session failed");
+        if let Some((eid, generation)) = engine_id {
+            self.close_engine_session(eid, generation).await;
         }
         SessionResponse::Closed { session_id: id }
     }
@@ -622,21 +623,9 @@ impl ProviderService {
         };
         let shape = self.engine.shape();
         let t = &req.tensor;
-        if t.n_embd() != shape.n_embd {
-            return reject(err(
-                ErrorCode::BadRequest,
-                format!("n_embd must be {}", shape.n_embd),
-            ));
-        }
         let rows = t.n_tokens();
-        if rows > self.cfg.max_rows_per_forward {
-            return reject(err(
-                ErrorCode::Budget,
-                format!(
-                    "at most {} rows per forward request",
-                    self.cfg.max_rows_per_forward
-                ),
-            ));
+        if let Err(e) = self.check_size(rows, t.n_embd()) {
+            return reject(e);
         }
         let ((engine_id, generation), others) = {
             let mut s = self.sessions.lock().await;
@@ -747,11 +736,18 @@ impl ProviderService {
                         if self.restarts_seen.fetch_max(g, Ordering::SeqCst) < g {
                             inc(&self.metrics.engine_restarts);
                         }
-                        // Every session is gone after a restart.
-                        s.map.clear();
+                        // A restart loses every older session. Without one
+                        // (a failed batch entry) the engine still holds them
+                        // all: drop and close only this one.
+                        let restarted = g != generation;
+                        if restarted {
+                            s.map.retain(|_, x| x.generation == g);
+                        } else {
+                            s.map.remove(&req.session_id);
+                        }
                         (
                             err(ErrorCode::Internal, "engine failure; session lost"),
-                            false,
+                            !restarted,
                         )
                     }
                     EngineFailure::Budget(m) => {
@@ -776,6 +772,24 @@ impl ProviderService {
                 ForwardResponse::Error(msg)
             }
         }
+    }
+
+    /// Limits on one step's input, whatever route it arrives by.
+    fn check_size(&self, rows: u32, n_embd: u32) -> Result<(), ErrorMsg> {
+        let want = self.engine.shape().n_embd;
+        if n_embd != want {
+            return Err(err(ErrorCode::BadRequest, format!("n_embd must be {want}")));
+        }
+        if rows > self.cfg.max_rows_per_forward {
+            return Err(err(
+                ErrorCode::Budget,
+                format!(
+                    "at most {} rows per forward request",
+                    self.cfg.max_rows_per_forward
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Close sessions idle longer than the timeout. Returns how many.
@@ -811,11 +825,7 @@ impl ProviderService {
         };
         for (eid, generation) in &victims {
             inc(&self.metrics.sessions_evicted);
-            if *generation == gen_now
-                && let Err(e) = self.engine.close_session(*eid).await
-            {
-                tracing::debug!(error = %e, "closing idle session failed");
-            }
+            self.close_engine_session(*eid, *generation).await;
         }
         victims.len()
     }
@@ -1235,6 +1245,10 @@ mod tests {
         /// Refuse sessions over part of the range.
         no_ranges: AtomicBool,
         fail_next: AtomicBool,
+        /// Session opens take a while.
+        slow_open: AtomicBool,
+        /// Next forward fails like an engine failure without a restart.
+        internal_next: AtomicBool,
         /// Next forward fails with BAD_ARG (e.g. a non-finite result).
         bad_next: AtomicBool,
         /// Refuse f16 sessions.
@@ -1262,6 +1276,9 @@ mod tests {
             dtype == DType::F32 || !self.no_f16.load(Ordering::SeqCst)
         }
         async fn open_session(&self, id: [u8; 16], n_ctx: u32) -> Result<(), EngineFailure> {
+            if self.slow_open.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let mut s = self.sessions.lock().unwrap();
             if s.len() >= FAKE_ENGINE_SESSIONS {
                 return Err(EngineFailure::Budget("max_sessions".into()));
@@ -1292,6 +1309,9 @@ mod tests {
                 self.generation.fetch_add(1, Ordering::SeqCst);
                 self.sessions.lock().unwrap().clear();
                 return Err(EngineFailure::Crashed("boom".into()));
+            }
+            if self.internal_next.swap(false, Ordering::SeqCst) {
+                return Err(EngineFailure::Crashed("batch entry".into()));
             }
             if !self.sessions.lock().unwrap().contains_key(&id) {
                 return Err(EngineFailure::BadState("unknown".into()));
@@ -1458,6 +1478,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec.record_unverified().free_sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failure_without_restart_drops_only_its_session() {
+        let (e, s) = svc();
+        let a = peer(1);
+        let id = open(&s, &a, 8).await.unwrap();
+        let other = open(&s, &a, 8).await.unwrap();
+        e.internal_next.store(true, Ordering::SeqCst);
+        assert_eq!(
+            run(&s, &a, fwd(id, 0, 0, 1, 4)).await.unwrap_err().code,
+            ErrorCode::Internal
+        );
+        assert_eq!(e.sessions.lock().unwrap().len(), 1, "engine slot freed");
+        run(&s, &a, fwd(other, 0, 0, 1, 4)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_that_lost_its_reservation_is_undone() {
+        let (e, s) = svc();
+        e.slow_open.store(true, Ordering::SeqCst);
+        let a = peer(1);
+        let (opened, ()) = tokio::join!(open(&s, &a, 8), s.shutdown(Duration::ZERO));
+        assert_eq!(opened.unwrap_err().code, ErrorCode::Internal);
+        assert!(e.sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

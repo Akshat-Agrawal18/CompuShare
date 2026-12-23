@@ -196,6 +196,13 @@ impl Downloader {
         let partial = self.store.partial_path(&b.hash);
         let chunk = self.cfg.chunk_size.clamp(1, MAX_CHUNK_LEN);
         let mut attempts = 0u32;
+        // At least two rounds: the first may only reveal a poisoned partial,
+        // and every source must still get a clean try after that.
+        let round = u32::try_from(self.sources.len()).unwrap_or(u32::MAX);
+        let budget = self.cfg.max_attempts.max(round.saturating_mul(2));
+        // Set after a hash mismatch: from then on a failed source's bytes are
+        // dropped, so it cannot keep poisoning what the next one resumes.
+        let mut poisoned = false;
         let mut src_idx = seed % self.sources.len();
         let mut received = 0u64;
         loop {
@@ -218,7 +225,8 @@ impl Downloader {
                         Err(ModelError::HashMismatch(h)) => {
                             tracing::warn!(target = ?b.target, source = %self.sources[src_idx].name(), "hash mismatch; discarding partial download");
                             attempts += 1;
-                            if attempts >= self.cfg.max_attempts {
+                            poisoned = true;
+                            if attempts >= budget {
                                 return Err(ModelError::HashMismatch(h));
                             }
                         }
@@ -228,14 +236,22 @@ impl Downloader {
                 Err(e) => {
                     attempts += 1;
                     tracing::warn!(target = ?b.target, source = %self.sources[src_idx].name(), attempt = attempts, error = %e, "chunk fetch failed");
-                    if attempts >= self.cfg.max_attempts {
+                    if attempts >= budget {
                         return Err(ModelError::Download(format!(
                             "{:?}: giving up after {attempts} attempts: {e}",
                             b.target
                         )));
                     }
-                    let shift = (attempts - 1).min(4);
-                    tokio::time::sleep(self.cfg.retry_backoff * (1u32 << shift)).await;
+                    if poisoned {
+                        // Missing is fine: the next pass recreates it.
+                        let _ = tokio::fs::remove_file(&partial).await;
+                    }
+                    // A source lacking the blob only costs a wait once a round.
+                    if !matches!(e, SourceError::NotAvailable(_)) || attempts.is_multiple_of(round)
+                    {
+                        let shift = (attempts - 1).min(4);
+                        tokio::time::sleep(self.cfg.retry_backoff * (1u32 << shift)).await;
+                    }
                 }
             }
             src_idx = (src_idx + 1) % self.sources.len();
@@ -286,10 +302,12 @@ impl Downloader {
                 )));
             }
             f.write_all(&data).await.map_err(io)?;
+            // tokio writes in the background: wait, so a later error cannot
+            // leave the resume length behind the file.
+            f.flush().await.map_err(io)?;
             have += u64::from(len);
             *received += u64::from(len);
         }
-        f.flush().await.map_err(io)?;
         f.sync_all().await.map_err(io)?;
         Ok(())
     }

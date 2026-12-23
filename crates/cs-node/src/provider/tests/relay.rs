@@ -383,3 +383,18 @@ async fn steps_sent_ahead_wait_their_turn() {
     assert_eq!(code(s5.await.unwrap()), ErrorCode::Relay);
     assert_eq!(a.relay_waiting(), (0, 0));
 }
+
+#[tokio::test]
+async fn an_oversized_step_is_refused_before_it_waits() {
+    let (c, ai, _a, _bi, b) = pair(60_000);
+    let sb = open(&b, &c, 16).await.unwrap();
+    let rows = DEFAULT_MAX_ROWS_PER_FORWARD + 1;
+    // Step 1 would otherwise hold its tensor until step 0 arrives.
+    for input in [RelayInput::Tensor(ones(rows)), from(&ai, rows)] {
+        assert_eq!(
+            code(send(&b, &c, step(sb, 1, input, None)).await),
+            ErrorCode::Budget
+        );
+    }
+    assert_eq!(b.relay_waiting(), (0, 0));
+}

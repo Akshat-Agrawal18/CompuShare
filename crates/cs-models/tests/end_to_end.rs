@@ -340,6 +340,55 @@ async fn custom_chunk_source() {
     );
 }
 
+/// Answers each blob's first request with zeros, then fails.
+#[derive(Debug, Default)]
+struct PoisonSource(std::sync::Mutex<std::collections::HashSet<u64>>);
+
+impl ChunkSource for PoisonSource {
+    fn name(&self) -> String {
+        "poison".into()
+    }
+    fn fetch(&self, req: ChunkFetch) -> FetchFuture<'_> {
+        let first = req.offset == 0 && self.0.lock().unwrap().insert(req.target_file_offset);
+        Box::pin(async move {
+            if first {
+                Ok(vec![0; req.len as usize])
+            } else {
+                Err(SourceError::Transient("gone".into()))
+            }
+        })
+    }
+}
+
+/// Has nothing.
+#[derive(Debug)]
+struct EmptySource;
+
+impl ChunkSource for EmptySource {
+    fn name(&self) -> String {
+        "empty".into()
+    }
+    fn fetch(&self, _: ChunkFetch) -> FetchFuture<'_> {
+        Box::pin(async { Err(SourceError::NotAvailable("no".into())) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn useless_sources_cannot_block_a_good_one() {
+    let f = fixture(1);
+    let good: Arc<dyn ChunkSource> = Arc::new(MemSource {
+        file: f.file.clone(),
+        manifest: f.manifest.clone(),
+    });
+    let mut sources: Vec<Arc<dyn ChunkSource>> = vec![Arc::new(PoisonSource::default())];
+    sources.extend((0..4).map(|_| Arc::new(EmptySource) as Arc<dyn ChunkSource>));
+    sources.push(good);
+    let mut c = cfg(); // max_attempts 3, fewer than the sources
+    c.concurrency = 1;
+    let d = Downloader::new(f.store.clone(), sources, c).unwrap();
+    d.fetch(&f.manifest, &blocks(0, 1)).await.unwrap();
+}
+
 #[test]
 fn store_rejects_wrong_hash_and_serves_ranges() {
     let f = fixture(1);

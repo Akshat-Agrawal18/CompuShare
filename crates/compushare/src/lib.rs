@@ -7,7 +7,7 @@ pub mod models;
 pub mod node;
 pub mod swarm;
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -543,8 +543,11 @@ async fn chat(
         let printer = tokio::spawn(async move {
             let mut out = String::new();
             let mut so = std::io::stdout();
+            // Providers influence the text: keep escape codes off a terminal.
+            let tty = so.is_terminal();
             while let Some(GenEvent::Text(t)) = rx.recv().await {
-                let _ = so.write_all(t.as_bytes());
+                let shown = if tty { printable(&t) } else { t.clone() };
+                let _ = so.write_all(shown.as_bytes());
                 let _ = so.flush();
                 out.push_str(&t);
             }
@@ -607,9 +610,9 @@ async fn chat(
             Err(e) => {
                 if one_shot {
                     c.net.shutdown().await;
-                    bail!("{e}");
+                    bail!("{}", printable(&e.to_string()));
                 }
-                eprintln!("error: {e}");
+                eprintln!("error: {}", printable(&e.to_string()));
                 if !raw {
                     history.pop();
                 }
@@ -621,6 +624,14 @@ async fn chat(
     }
     c.net.shutdown().await;
     Ok(())
+}
+
+/// `s` without control characters other than newline and tab (error messages
+/// and generated text come from other peers).
+fn printable(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
 }
 
 async fn serve(
@@ -653,6 +664,11 @@ async fn serve(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn peer_text_cannot_drive_the_terminal() {
+        assert_eq!(printable("a\u{1b}]52;c;x\u{7}\r\n\té"), "a]52;c;x\n\té");
+    }
 
     #[test]
     fn cli_parses() {
