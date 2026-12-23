@@ -124,6 +124,9 @@ enum Proto {
     Announce,
 }
 
+/// Membership handshakes sent again on another connection, per peer.
+const MAX_AUTH_RETRIES: u8 = 3;
+
 type Reply<T> = oneshot::Sender<Result<T, NetError>>;
 
 /// A pending DHT provider lookup: peers found so far and where to send them.
@@ -213,6 +216,8 @@ struct PeerState {
     ip_prefix: Option<String>,
     auth: AuthState,
     auth_sent: bool,
+    /// Handshakes sent again because their connection closed under them.
+    auth_retries: u8,
     listen_addrs: Vec<Multiaddr>,
     /// We verified their certificate.
     verified: Option<Member>,
@@ -943,6 +948,10 @@ impl State {
         };
         if s.accepted_us {
             self.mark_ready(peer, Some(m));
+        } else {
+            // Their request arrived, so a connection works: if ours was
+            // lost, ask now. Does nothing while one is in flight.
+            self.send_auth(peer);
         }
     }
 
@@ -1197,6 +1206,7 @@ impl State {
                 AuthState::Public
             },
             auth_sent: false,
+            auth_retries: 0,
             listen_addrs: Vec::new(),
             verified: None,
             accepted_us: false,
@@ -1382,9 +1392,25 @@ impl State {
             } => {
                 self.out_auth.remove(&request_id);
                 tracing::debug!(%peer, %error, "auth request failed");
+                let lost = matches!(
+                    error,
+                    rr::OutboundFailure::ConnectionClosed | rr::OutboundFailure::Io(_)
+                );
+                let mut again = false;
                 if let Some(s) = self.peers.get_mut(&peer) {
                     // Allow one more attempt on the next connection.
                     s.auth_sent = false;
+                    // Two dials can leave two connections, one of which
+                    // closes at once. If another is still up there may be no
+                    // "next connection": ask again on the one that is.
+                    again =
+                        lost && s.conns > 0 && !s.accepted_us && s.auth_retries < MAX_AUTH_RETRIES;
+                    if again {
+                        s.auth_retries += 1;
+                    }
+                }
+                if again {
+                    self.send_auth(peer);
                 }
             }
             rr::Event::InboundFailure { peer, error, .. } => {
